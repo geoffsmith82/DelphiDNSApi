@@ -130,6 +130,19 @@ This project now supports DNS + ACME DNS-01 workflows for the following provider
 
 ---
 
+## 📦 Certificates for a server (`Source/Certificates`)
+
+For a program that gets its own certificate and renews it. No OpenSSL and no Indy: the units need the sibling
+repositories [LibIO](https://github.com/geoffsmith82/libio) (network) and DelphiCrypto (keys and signatures).
+
+- `Cert.Obtain.pas`: all of it in one call, `TCertificateOrder.Obtain(Names)`, which blocks for minutes and returns a
+  PKCS#12 file; `CertIsDue` says when to call it again
+- `Cert.Acme.pas`: the ACME client (RFC 8555, DNS-01)
+- `Cert.DnsHost.pas`: sets and removes records at Vultr, Cloudflare, DigitalOcean or Bunny
+- `Cert.DnsLookup.pas`: asks the domain's own name servers whether they show a record yet
+
+The ACME client in `Demos/ACMEConsole` is separate from these.
+
 ## 📂 Certificate Storage Layout (New)
 
 Matches Certbot conventions for maximum compatibility.
