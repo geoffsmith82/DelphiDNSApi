@@ -507,7 +507,7 @@ begin
         TApiKeyStore.GetInstance.SaveApiKey(SecretPrefix + Secrets[I, 0], Value);
         // Out of the file only when it can be read back
         if TApiKeyStore.GetInstance.LoadApiKey(SecretPrefix + Secrets[I, 0]) <> Value then
-          raise EApiKeyStore.Create('The key store did not keep a key');
+          raise Exception.Create('The key store did not keep a key');
       end;
       if Ini.ValueExists(Secrets[I, 0], Secrets[I, 1]) then
         Ini.DeleteKey(Secrets[I, 0], Secrets[I, 1]);

@@ -15,7 +15,9 @@ uses
   DNS.Ubiquiti in '..\..\Source\DNS.Ubiquiti.pas',
   DNS.Vultr in '..\..\Source\DNS.Vultr.pas',
   ApiKeyStore in '..\..\Libs\ApiKeyStore\ApiKeyStore.pas',
-  ApiKeyStore.Windows in '..\..\Libs\ApiKeyStore\ApiKeyStore.Windows.pas';
+  ApiKeyStore.Windows in '..\..\Libs\ApiKeyStore\ApiKeyStore.Windows.pas',
+  ApiKeyStore.OSX in '..\..\Libs\ApiKeyStore\ApiKeyStore.OSX.pas',
+  ApiKeyStore.Android in '..\..\Libs\ApiKeyStore\ApiKeyStore.Android.pas';
 
 {$R *.res}
 

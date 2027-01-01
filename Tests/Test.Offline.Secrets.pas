@@ -30,7 +30,7 @@ uses
 type
   TStore = class(TWindowsApiKeyStore)
   protected
-    function GetFileName: string; override;
+    function StoreFileName: string; override;
   public
     FileName: string;
   end;
@@ -47,7 +47,7 @@ function ConvertSecurityDescriptorToStringSecurityDescriptorW(ASD: Pointer; ARev
 function ConvertStringSecurityDescriptorToSecurityDescriptorW(AText: PWideChar; ARevision: DWORD; out ASD: Pointer;
   ASize: PDWORD): BOOL; stdcall; external advapi32;
 
-function TStore.GetFileName: string;
+function TStore.StoreFileName: string;
 begin
   Result := FileName;
 end;
@@ -155,7 +155,7 @@ begin
       procedure
       begin
         Store.SaveApiKey('b', 'x');
-      end, EApiKeyStore);
+      end, Exception);
     Assert.AreEqual('{"a":', TFile.ReadAllText(Store.FileName));
   finally
     Store.Free;
