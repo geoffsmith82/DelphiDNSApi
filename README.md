@@ -141,7 +141,24 @@ repositories [LibIO](https://github.com/geoffsmith82/libio) (network) and Delphi
 - `Cert.DnsHost.pas`: sets and removes records at Vultr, Cloudflare, DigitalOcean or Bunny
 - `Cert.DnsLookup.pas`: asks the domain's own name servers whether they show a record yet
 
-The ACME client in `Demos/ACMEConsole` is separate from these.
+The ACME client in `Source/ACME` is separate from these.
+
+---
+
+## 📦 ACME client with OpenSSL (`Source/ACME`)
+
+The `ACME.Client.*` units, for Windows. They need [TaurusTLS](https://github.com/TaurusTLS-Developers/TaurusTLS) 1.1.62
+or later and the OpenSSL DLLs. `Demos/ACMEConsole` is a command line program that uses them.
+
+`TAcmeClient.Create` uses the live Let's Encrypt server unless it is given another address; pass
+`LetsEncryptStagingUrl` for trials.
+
+## 📦 DPM packages
+
+| Package                          | Spec file                | Contents                                                       |
+| -------------------------------- | ------------------------ | -------------------------------------------------------------- |
+| `geoffsmith82.DelphiDNSApi`      | `DelphiDNSApi.dspec`     | `Source`: the DNS providers, SPF, DKIM and DMARC                |
+| `geoffsmith82.DelphiDNSApi.ACME` | `DelphiDNSApi.ACME.dspec`| `Source/ACME`; installs TaurusTLS and the package above with it |
 
 ## 📂 Certificate Storage Layout (New)
 

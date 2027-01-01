@@ -105,17 +105,14 @@ begin
 end;
 
 function DefaultDirectoryUrl(const Opts: TAcmeConsoleOptions): string;
-const
-  ProdUrl = 'https://acme-v02.api.letsencrypt.org/directory';
-  StagingUrl = 'https://acme-staging-v02.api.letsencrypt.org/directory';
 begin
   if Opts.ServerUrl <> '' then
     Exit(Opts.ServerUrl);
 
   if Opts.Staging then
-    Result := StagingUrl
+    Result := LetsEncryptStagingUrl
   else
-    Result := ProdUrl;
+    Result := LetsEncryptUrl;
 end;
 
 function DefaultStorageRoot: string;
@@ -655,8 +652,7 @@ begin
           Opts.Domains.ToArray,
           Opts.Email,
           CertPem, KeyPem, ChainPem,
-          Opts.PreferredChallenge,
-          Opts.Staging
+          Opts.PreferredChallenge
         );
 
         StorageRoot := EffectiveStorageRoot(Opts);

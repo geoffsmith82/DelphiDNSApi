@@ -1,0 +1,49 @@
+# DPM package spec file
+min dpm client version: 1.0.0
+metadata:
+  id: geoffsmith82.DelphiDNSApi.ACME
+  version: 1.0.1
+  description: "ACME (Let's Encrypt) client that proves domains with the DNS providers of DelphiDNSApi"
+  authors:
+    - Geoffrey Smith
+  projectUrl: https://github.com/geoffsmith82/DelphiDNSApi
+  repositoryUrl: https://github.com/geoffsmith82/DelphiDNSApi
+  license: MIT
+  tags:
+    - ACME
+    - LetsEncrypt
+    - certificates
+    - DNS
+  readme: README.md
+targetPlatforms:
+  - compiler from: delphi12.0
+    compiler to: delphi13.0
+    platforms:
+      - win32
+      - win64
+templates:
+  - name: default
+    dependencies:
+      # Released together with this package, under the same version number
+      - id: geoffsmith82.DelphiDNSApi
+        version: $version$
+      - id: TaurusTLS_Developers.TaurusTLS
+        version: "[1.1.62,]"
+    source:
+      - src: ./LICENSE
+      - src: ./Source/ACME/*.pas
+        dest: Source/ACME
+      # DPM generates this from the package definition below
+      - src: ./Packages/*.dproj
+    package definitions:
+      - project: ./Packages/DelphiDNSApiAcmeR.dproj
+        kind: runtime
+        files:
+          - ./Source/ACME/*.pas
+        requires:
+          - rtl
+          - IndySystem
+          - TaurusTLS_RT
+          - DelphiDNSApiR
+    build:
+      - project: ./Packages/DelphiDNSApiAcmeR.dproj

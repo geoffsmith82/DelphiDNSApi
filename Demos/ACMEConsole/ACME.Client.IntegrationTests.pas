@@ -58,17 +58,14 @@ implementation
 
 // Copied from ACME.Client.CmdLine to avoid dependencies
 function DefaultDirectoryUrl(const Opts: TAcmeConsoleOptions): string;
-const
-  ProdUrl = 'https://acme-v02.api.letsencrypt.org/directory';
-  StagingUrl = 'https://acme-staging-v02.api.letsencrypt.org/directory';
 begin
   if Opts.ServerUrl <> '' then
     Exit(Opts.ServerUrl);
 
   if Opts.Staging then
-    Result := StagingUrl
+    Result := LetsEncryptStagingUrl
   else
-    Result := ProdUrl;
+    Result := LetsEncryptUrl;
 end;
 
 function CredOrOpt(const OptValue: string; const Creds: TDictionary<string, string>; const Keys: array of string): string;
@@ -303,8 +300,7 @@ begin
             Opts.Domains.ToArray,
             Opts.Email,
             CertPem, KeyPem, ChainPem,
-            Opts.PreferredChallenge,
-            Opts.Staging
+            Opts.PreferredChallenge
           );
 
           // Verify certificate was issued
@@ -378,8 +374,7 @@ begin
             Opts.Domains.ToArray,
             Opts.Email,
             CertPem, KeyPem, ChainPem,
-            Opts.PreferredChallenge,
-            Opts.Staging
+            Opts.PreferredChallenge
           );
 
           // Install to Windows store

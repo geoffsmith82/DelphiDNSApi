@@ -79,7 +79,7 @@
         <DelphiCompile Include="$(MainSource)">
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
-        <DCCReference Include="ACME.Client.pas"/>
+        <DCCReference Include="..\..\Source\ACME\ACME.Client.pas"/>
         <DCCReference Include="..\..\Source\DNS.Azure.pas"/>
         <DCCReference Include="..\..\Source\DNS.Base.pas"/>
         <DCCReference Include="..\..\Source\DNS.Bunny.pas"/>
@@ -89,12 +89,13 @@
         <DCCReference Include="..\..\Source\DNS.Helpers.pas"/>
         <DCCReference Include="..\..\Source\DNS.Route53.pas"/>
         <DCCReference Include="..\..\Source\DNS.Vultr.pas"/>
-        <DCCReference Include="ACME.TaurusCrypto.pas"/>
+        <DCCReference Include="..\..\Source\ACME\ACME.TaurusCrypto.pas"/>
         <DCCReference Include="ACME.Client.CmdLine.pas"/>
-        <DCCReference Include="ACME.Client.Dns01.pas"/>
-        <DCCReference Include="ACME.Client.Types.pas"/>
-        <DCCReference Include="ACME.Client.SecureFiles.pas"/>
-        <DCCReference Include="ACME.Client.Http01.pas"/>
+        <DCCReference Include="..\..\Source\ACME\ACME.Client.Dns01.pas"/>
+        <DCCReference Include="..\..\Source\ACME\ACME.Client.Types.pas"/>
+        <DCCReference Include="..\..\Source\ACME\ACME.Client.WinCertStore.pas"/>
+        <DCCReference Include="..\..\Source\ACME\ACME.Client.SecureFiles.pas"/>
+        <DCCReference Include="..\..\Source\ACME\ACME.Client.Http01.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>

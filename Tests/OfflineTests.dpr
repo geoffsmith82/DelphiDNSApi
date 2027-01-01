@@ -20,7 +20,7 @@ uses
   DNS.Vultr in '..\Source\DNS.Vultr.pas',
   ApiKeyStore in '..\Libs\ApiKeyStore\ApiKeyStore.pas',
   ApiKeyStore.Windows in '..\Libs\ApiKeyStore\ApiKeyStore.Windows.pas',
-  ACME.Client.SecureFiles in '..\Demos\ACMEConsole\ACME.Client.SecureFiles.pas',
+  ACME.Client.SecureFiles in '..\Source\ACME\ACME.Client.SecureFiles.pas',
   Test.Offline.Server in 'Test.Offline.Server.pas',
   Test.Offline.RecordSets in 'Test.Offline.RecordSets.pas',
   Test.Offline.Secrets in 'Test.Offline.Secrets.pas';

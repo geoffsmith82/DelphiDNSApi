@@ -11,10 +11,13 @@ uses
   System.Net.HttpClient,
   System.Net.URLClient,
   System.JSON,
-  FMX.Types,
   ACME.Client.Types,
   ACME.Client.SecureFiles,
   ACME.TaurusCrypto;
+
+const
+  LetsEncryptUrl        = 'https://acme-v02.api.letsencrypt.org/directory';
+  LetsEncryptStagingUrl = 'https://acme-staging-v02.api.letsencrypt.org/directory';   // for trials; browsers do not trust its certificates
 
 type
   EAcmeClientError = class(Exception);
@@ -61,7 +64,7 @@ type
     procedure SaveCertificateSet(const Domains: TArray<string>; const CertPem,
       ChainPem, PrivateKeyPem, DirectoryUrl, AuthMethod, DnsProvider: string);
   public
-    constructor Create(const ADirectoryUrl: string = 'https://acme-v02.api.letsencrypt.org/directory');
+    constructor Create(const ADirectoryUrl: string = LetsEncryptUrl);
     destructor Destroy; override;
  
     procedure AddSolver(const Solver: IAcmeChallengeSolver);
@@ -71,8 +74,7 @@ type
     // High-level: obtain cert + key & full chain as PEM
     procedure ObtainCertificate(const Domains: TArray<string>; const Email: string;
       out CertificatePem, PrivateKeyPem, ChainPem: string;
-      PrefType: TChallengeType = ctDns01;
-      UseStaging: Boolean = True);
+      PrefType: TChallengeType = ctDns01);
  
     function ComputeDns01TxtValue(const Token: string): string;
  
@@ -92,12 +94,16 @@ uses
 
 { TAcmeClient *****************************************************************}
 
-function StringToChallengeType(str:string): TChallengeType;
+// False for types that no solver here can do, such as tls-alpn-01
+function TryStringToChallengeType(const S: string; out ChallengeType: TChallengeType): Boolean;
 begin
-  if str.Contains('http01') then
-    Result := ctHttp01
+  Result := True;
+  if S = 'http-01' then
+    ChallengeType := ctHttp01
+  else if S = 'dns-01' then
+    ChallengeType := ctDns01
   else
-    Result := ctDns01;
+    Result := False;
 end;
 
 function ChallengeTypeToString(challengeType:TChallengeType):String ;
@@ -330,17 +336,17 @@ begin
         IdentObj := AuthObj.GetValue('identifier') as TJSONObject;
         A.Identifier := IdentObj.GetValue<string>('value');
         A.Status := StatusFromStr(AuthObj.GetValue<string>('status'));
-        Log.d(AuthObj.GetValue<string>('status'));
 
         ChallArr := AuthObj.GetValue('challenges') as TJSONArray;
-        SetLength(A.Challenges, ChallArr.Count);
+        A.Challenges := nil;
         for J := 0 to ChallArr.Count - 1 do
         begin
           ChallObj := ChallArr.Items[J] as TJSONObject;
-          C.ChallengeType := StringToChallengeType(ChallObj.GetValue<string>('type'));
+          if not TryStringToChallengeType(ChallObj.GetValue<string>('type'), C.ChallengeType) then
+            Continue;
           C.Url           := ChallObj.GetValue<string>('url');
           C.Token         := ChallObj.GetValue<string>('token');
-          A.Challenges[J] := C;
+          A.Challenges := A.Challenges + [C];
         end;
 
         Auths.Add(A);
@@ -409,9 +415,12 @@ begin
 
     // Find matching solver
     Solver := nil;
-    for Solver in FSolvers do
-      if Solver.CanSolve(Chall.ChallengeType) then
+    for var Candidate in FSolvers do
+      if Candidate.CanSolve(Chall.ChallengeType) then
+      begin
+        Solver := Candidate;
         Break;
+      end;
 
     if Solver = nil then
       raise EAcmeClientError.CreateFmt('No solver for challenge type %s', [ChallengeTypeToString(Chall.ChallengeType)]);
@@ -684,7 +693,7 @@ end;
 
 procedure TAcmeClient.ObtainCertificate(const Domains: TArray<string>;
   const Email: string; out CertificatePem, PrivateKeyPem, ChainPem: string;
-  PrefType: TChallengeType; UseStaging: Boolean);
+  PrefType: TChallengeType);
 var
   Payload: TJSONObject;
   IdArr: TJSONArray;
