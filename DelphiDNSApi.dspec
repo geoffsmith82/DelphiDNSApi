@@ -1,84 +1,108 @@
-{
- "metadata": {
-  "id": "geoffsmith82.DelphiDNSApi",
-  "version": "1.0.1",
-  "description": "Provides Implementations of vendor neutral DNS API editing ",
-  "icon": "Source\\DNSAPI.png",
-  "authors": "Geoffrey Smith",
-  "projectUrl": "https://github.com/geoffsmith82/DelphiDNSApi",
-  "repositoryUrl": "https://github.com/geoffsmith82/DelphiDNSApi",
-  "repositoryCommit": "8b00e58c3a76cafe392bd8975271b96365305789",
-  "license": "MIT",
-  "copyright": "",
-  "tags": "DNS ACME",
-  "readme": "README.md"
- },
- "targetPlatforms": [
-  {
-   "compiler": "XE7",
-   "platforms": "Win32, Win64, OSX32, Android, iOS32, iOSSimulator",
-   "template": "default"
-  },
-  {
-   "compiler": "XE8",
-   "platforms": "Win32, Win64, OSX32, Android, iOS32, iOS64, iOSSimulator",
-   "template": "default"
-  },
-  {
-   "compiler": "10.0",
-   "platforms": "Win32, Win64, OSX32, Android, iOS32, iOS64, iOSSimulator",
-   "template": "default"
-  },
-  {
-   "compiler": "10.1",
-   "platforms": "Win32, Win64, OSX32, Android, iOS32, iOS64, iOSSimulator",
-   "template": "default"
-  },
-  {
-   "compiler": "10.2",
-   "platforms": "Win32, Win64, OSX32, Android, iOS32, iOS64, iOSSimulator, LinuxIntel64",
-   "template": "default"
-  },
-  {
-   "compiler": "10.3",
-   "platforms": "Win32, Win64, OSX32, OSX64, Android, Android64, iOS32, iOS64, iOSSimulator, LinuxIntel64",
-   "template": "default"
-  },
-  {
-   "compiler": "10.4",
-   "platforms": "Win32, Win64, OSX64, Android, Android64, iOS64, iOSSimulator, LinuxIntel64",
-   "template": "default"
-  },
-  {
-   "compiler": "11.0",
-   "platforms": "Win32, Win64, OSX64, OSXARM64, Android, Android64, iOS64, LinuxIntel64",
-   "template": "default"
-  },
-  {
-   "compiler": "12.0",
-   "platforms": "Win32, Win64, OSX64, OSXARM64, Android, Android64, iOS64, LinuxIntel64",
-   "template": "default"
-  },
-  {
-   "compiler": "13.0",
-   "platforms": "Win32, Win64, OSX64, OSXARM64, Android, Android64, iOS64, LinuxIntel64",
-   "template": "default"
-  }
- ],
- "templates": [
-  {
-   "name": "default",
-   "source": [
-    {
-     "src": "C:\\Programming\\DelphiDNSApi\\Source\\*.pas",
-     "dest": "."
-    }
-   ],
-   "searchPaths": [
-    {
-     "path": "."
-    }
-   ]
-  }
- ]
-}
+# DPM package spec file
+min dpm client version: 1.0.0
+metadata:
+  id: geoffsmith82.DelphiDNSApi
+  version: 1.0.1
+  description: "Provides Implementations of vendor neutral DNS API editing"
+  authors:
+    - Geoffrey Smith
+  projectUrl: https://github.com/geoffsmith82/DelphiDNSApi
+  repositoryUrl: https://github.com/geoffsmith82/DelphiDNSApi
+  license: MIT
+  tags:
+    - DNS
+    - ACME
+  readme: README.md
+targetPlatforms:
+  - compiler from: delphi12.0
+    compiler to: delphi13.0
+    platforms:
+      - win32
+      - win64
+      - macos64
+      - macosarm64
+      - android
+      - android64
+      - ios64
+      - linux64
+templates:
+  # Source/Certificates is left out: it needs LibIO and DelphiCrypto
+  - name: default
+    source:
+      - src: ./LICENSE
+      - src: ./Source/*.pas
+        dest: Source
+      # DPM generates these from the package definitions below
+      - src: ./Packages/*.dproj
+    package definitions:
+      - project: ./Packages/DelphiDNSApiR.dproj
+        kind: runtime
+        platforms:
+          - win32
+          - win64
+          - macos64
+          - macosarm64
+          - android
+          - android64
+          - ios64
+        files:
+          - ./Source/*.pas
+        exclude:
+          - DNS.SPF.*.pas
+          - DNS.DKIM.Validation.pas
+        requires:
+          - rtl
+          - xmlrtl
+          - RESTComponents
+          # REST's HTTP layer; unlisted, its units would be compiled into this package
+          - IndySystem
+          - IndyCore
+          - IndyProtocols
+          - IndyIPCommon
+          - IndyIPClient
+      # Delphi has no IndyIPCommon or IndyIPClient for Linux
+      - project: ./Packages/DelphiDNSApiLinuxR.dproj
+        kind: runtime
+        platforms:
+          - linux64
+        files:
+          - ./Source/*.pas
+        exclude:
+          - DNS.SPF.*.pas
+          - DNS.DKIM.Validation.pas
+        requires:
+          - rtl
+          - xmlrtl
+          - RESTComponents
+          - IndySystem
+          - IndyCore
+          - IndyProtocols
+      # These use the Windows API
+      - project: ./Packages/DelphiDNSApiSpfR.dproj
+        kind: runtime
+        platforms:
+          - win32
+          - win64
+        files:
+          - ./Source/DNS.SPF.*.pas
+          - ./Source/DNS.DKIM.Validation.pas
+        requires:
+          - rtl
+          - DelphiDNSApiR
+    build:
+      - project: ./Packages/DelphiDNSApiR.dproj
+        platforms:
+          - win32
+          - win64
+          - macos64
+          - macosarm64
+          - android
+          - android64
+          - ios64
+      - project: ./Packages/DelphiDNSApiLinuxR.dproj
+        platforms:
+          - linux64
+      - project: ./Packages/DelphiDNSApiSpfR.dproj
+        platforms:
+          - win32
+          - win64
