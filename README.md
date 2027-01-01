@@ -29,7 +29,7 @@ This project now includes:
 * **Manage DNS zones** from supported providers.
 * **Create and delete zones** via the UI.
 * **Add, edit, delete DNS records** using provider APIs.
-* **Secure credential storage** for provider API keys.
+* **Secure credential storage** for provider API keys (Windows: encrypted with DPAPI for the current user).
 * **Consistent interface** across all DNS providers.
 * **FMX UI with animated panels & responsive layouts**.
 

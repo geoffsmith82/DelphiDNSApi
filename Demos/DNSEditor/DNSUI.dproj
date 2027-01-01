@@ -304,6 +304,8 @@
         <DCCReference Include="..\..\Source\DNS.Route53.pas"/>
         <DCCReference Include="..\..\Source\DNS.Vultr.pas"/>
         <DCCReference Include="..\..\Source\DNS.Ubiquiti.pas"/>
+        <DCCReference Include="..\..\Libs\ApiKeyStore\ApiKeyStore.pas"/>
+        <DCCReference Include="..\..\Libs\ApiKeyStore\ApiKeyStore.Windows.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>

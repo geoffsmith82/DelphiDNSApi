@@ -227,7 +227,7 @@ begin
     // Read all from BIO
     Result := '';
     repeat
-      Len := BIO_read(Bio, Buf, SizeOf(Buf));  // ← FIXED
+      Len := BIO_read(Bio, @Buf, SizeOf(Buf));  // ← FIXED
       if Len > 0 then
       begin
         SetLength(Temp, Len);
@@ -259,7 +259,7 @@ begin
 
     Result := '';
     repeat
-      Len := BIO_read(Bio, Buf, SizeOf(Buf));
+      Len := BIO_read(Bio, @Buf, SizeOf(Buf));
       if Len > 0 then
       begin
         SetLength(Temp, Len);
@@ -410,7 +410,7 @@ begin
   AnsiPem := AnsiString(Pem);
   pemLen := Length(AnsiPem);
 
-  Bio := BIO_new_mem_buf(AnsiPem[1], pemLen);
+  Bio := BIO_new_mem_buf(PAnsiChar(AnsiPem), pemLen);
 
   if Bio = nil then
     raise EAcmeCryptoError.Create('BIO_new_mem_buf failed');
@@ -610,7 +610,7 @@ begin
 
       Result := '';
       repeat
-        Len := BIO_read(Bio, Buf, SizeOf(Buf));
+        Len := BIO_read(Bio, @Buf, SizeOf(Buf));
         if Len > 0 then
         begin
           SetLength(Temp, Len);

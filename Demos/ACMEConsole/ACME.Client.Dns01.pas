@@ -14,7 +14,7 @@ type
   TAcmeDns01Solver = class(TInterfacedObject, IAcmeChallengeSolver)
   private
     FProvider: TBaseDNSProvider;
-    FCreatedRecords: TDictionary<string,string>; // domain → recordId
+    FCreatedRecords: TDictionary<string,string>; // challenge token → recordId; a domain and its wildcard have one each
     function FindBestZone(const Domain: string; out ZoneName: string): Boolean;
     function BuildRecordName(const Domain, ZoneName: string): string;
   public
@@ -63,7 +63,7 @@ begin
     for Z in Zones do
     begin
       if SameText(Domain, Z.Domain) or
-         SameText(Copy(Domain, Length(Domain) - Length(Z.Domain) + 1, MaxInt), Z.Domain) then
+         Domain.EndsWith('.' + Z.Domain, True) then
       begin
         if Length(Z.Domain) > BestLen then
         begin
@@ -84,7 +84,7 @@ var
 begin
   if SameText(Domain, ZoneName) then
     SubPart := ''
-  else if SameText(Copy(Domain, Length(Domain) - Length(ZoneName) + 1, MaxInt), ZoneName) then
+  else if Domain.EndsWith('.' + ZoneName, True) then
     SubPart := Copy(Domain, 1, Length(Domain) - Length(ZoneName) - 1)
   else
     SubPart := Domain; // fallback: fqdn
@@ -117,7 +117,7 @@ begin
       if Created = nil then
         raise EDNSAPIException.Create('CreateRecord returned nil');
 
-      FCreatedRecords.AddOrSetValue(Domain, Created.Id);
+      FCreatedRecords.AddOrSetValue(Challenge.Token, Created.Id);
     finally
       FreeAndNil(Created);
     end;
@@ -132,7 +132,7 @@ var
 begin
   if not FindBestZone(Domain, ZoneName) then
     Exit;
-  if FCreatedRecords.TryGetValue(Domain, RecordId) then
+  if FCreatedRecords.TryGetValue(Challenge.Token, RecordId) then
   begin
     try
       FProvider.DeleteRecord(ZoneName, RecordId);

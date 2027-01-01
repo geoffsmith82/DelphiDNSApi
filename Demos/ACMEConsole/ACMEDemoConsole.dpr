@@ -20,6 +20,7 @@ uses
   ACME.Client.CmdLine in 'ACME.Client.CmdLine.pas',
   ACME.Client.Dns01 in 'ACME.Client.Dns01.pas',
   ACME.Client.Types in 'ACME.Client.Types.pas',
+  ACME.Client.SecureFiles in 'ACME.Client.SecureFiles.pas',
   ACME.Client.Http01 in 'ACME.Client.Http01.pas';
 
 begin

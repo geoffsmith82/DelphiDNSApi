@@ -15,6 +15,8 @@ type
   TBunnyDNSProvider = class(TBaseDNSProvider)
   private
     function RecordTypeToEnumValue(value: TDNSRecordType): Integer;
+    function IsListed(AJson: TJSONObject): Boolean;
+    function EnumValueToRecordType(AValue: Integer; ARecord: TDNSRecord): Boolean;
   protected
     procedure SetAuthHeaders; override;
     function ParseRecord(AJson: TJSONObject): TDNSRecord; override;
@@ -120,7 +122,8 @@ begin
       begin
         if LItem is TJSONObject then
         begin
-          LZone.Records.Add(ParseRecord(TJSONObject(LItem)));
+          if IsListed(TJSONObject(LItem)) then
+            LZone.Records.Add(ParseRecord(TJSONObject(LItem)));
         end;
       end;
     end;
@@ -129,6 +132,20 @@ begin
   except
     FreeAndNil(LZone);
     raise;
+  end;
+end;
+
+// Bunny has kinds of its own (redirect, pull zone...) that would look like an A record here
+function TBunnyDNSProvider.IsListed(AJson: TJSONObject): Boolean;
+var
+  LType: Integer;
+  LRecord: TDNSRecord;
+begin
+  LRecord := TDNSRecord.Create;
+  try
+    Result := AJson.TryGetValue<Integer>('Type', LType) and EnumValueToRecordType(LType, LRecord);
+  finally
+    FreeAndNil(LRecord);
   end;
 end;
 
@@ -163,6 +180,7 @@ var
   LZones: TObjectList<TDNSZone>;
   LZone: TDNSZone;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := nil;
   LZones := ListZones;
   try
@@ -208,6 +226,8 @@ var
   LZone: TDNSZone;
   LResponse: TJSONObject;
 begin
+  LResponse := nil;
+  CheckPathPart(ADomain, 'domain');
   LZone := GetZone(ADomain);
   try
     LResponse := ExecuteRequest(rmDELETE, '/dnszone/' + LZone.Id) as TJSONObject;
@@ -220,12 +240,13 @@ end;
 
 function TBunnyDNSProvider.ParseRecord(AJson: TJSONObject): TDNSRecord;
 var
-  LType: string;
+  LType: Integer;
   LValue: string;
   LName: string;
   LTTL: Integer;
   LPriority: Integer;
-  LWeight, LPort: Integer;
+  LWeight, LPort, LFlags: Integer;
+  LTag: string;
   LId : Int64;
 begin
   Result := TDNSRecord.Create;
@@ -235,8 +256,8 @@ begin
       Result.Id := LId.ToString;
     if AJson.TryGetValue<string>('Name', LName) then
       Result.Name := LName;
-    if AJson.TryGetValue<string>('Type', LType) then
-      Result.RecordType := ParseRecordType(LType);
+    if AJson.TryGetValue<Integer>('Type', LType) then
+      EnumValueToRecordType(LType, Result);
     if AJson.TryGetValue<string>('Value', LValue) then
       Result.Value := LValue;
     if AJson.TryGetValue<Integer>('Ttl', LTTL) then
@@ -247,10 +268,28 @@ begin
       Result.Weight := LWeight;
     if AJson.TryGetValue<Integer>('Port', LPort) then
       Result.Port := LPort;
+    if (Result.RecordType = drtCAA) and AJson.TryGetValue<Integer>('Flags', LFlags) then
+      Result.Flags := LFlags;
+    if (Result.RecordType = drtCAA) and AJson.TryGetValue<string>('Tag', LTag) then
+      Result.Tag := LTag;
   except
     FreeandNil(Result);
     raise;
   end;
+end;
+
+// False for one of Bunny's own kinds (redirect, pull zone...) and others that the library lacks
+function TBunnyDNSProvider.EnumValueToRecordType(AValue: Integer; ARecord: TDNSRecord): Boolean;
+var
+  LType: TDNSRecordType;
+begin
+  for LType := Low(TDNSRecordType) to High(TDNSRecordType) do
+    if (LType <> drtSOA) and (RecordTypeToEnumValue(LType) = AValue) then
+    begin
+      ARecord.RecordType := LType;
+      Exit(True);
+    end;
+  Result := False;
 end;
 
 function TBunnyDNSProvider.RecordTypeToEnumValue(value: TDNSRecordType): Integer;
@@ -289,6 +328,12 @@ begin
       Result.AddPair('Weight', TJSONNumber.Create(ARecord.Weight));
       Result.AddPair('Port', TJSONNumber.Create(ARecord.Port));
     end;
+
+    if (ARecord.RecordType = drtCAA) and (ARecord.Tag <> '') then
+    begin
+      Result.AddPair('Flags', TJSONNumber.Create(ARecord.Flags));
+      Result.AddPair('Tag', ARecord.Tag);
+    end;
   except
     FreeandNil(Result);
     raise;
@@ -301,6 +346,7 @@ var
   LBunnyZone: TBunnyDNSZone;
   LRecord: TDNSRecord;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := TObjectList<TDNSRecord>.Create(True);
   LZone := GetZone(ADomain);
   try
@@ -323,6 +369,8 @@ var
   LBunnyZone: TBunnyDNSZone;
   LRecord: TDNSRecord;
 begin
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecordId, 'record id');
   LZone := GetZone(ADomain);
   try
     if LZone is TBunnyDNSZone then
@@ -346,6 +394,7 @@ var
   LResponse: TJSONObject;
   LId: Int64;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := nil;
   if not ValidateRecord(ARecord) then
     raise EDNSException.Create('Invalid record');
@@ -377,6 +426,9 @@ var
   LPayload: TJSONObject;
   LResponse: TJSONObject;
 begin
+  LResponse := nil;
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecord.Id, 'record id');
   if ARecord.Id = '' then
     raise EDNSException.Create('Record ID required for update');
 
@@ -400,6 +452,9 @@ var
   LZone: TDNSZone;
   LResponse: TJSONObject;
 begin
+  LResponse := nil;
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecordId, 'record id');
   LZone := GetZone(ADomain);
   try
     LResponse := ExecuteRequest(rmDELETE, '/dnszone/' + LZone.Id + '/records/' + ARecordId) as TJSONObject;

@@ -164,7 +164,7 @@ var
 begin
   AnsiPem := AnsiString(Pem);
   pemLen := Length(Pem);
-  Bio := BIO_new_mem_buf(AnsiPem[1], pemLen);
+  Bio := BIO_new_mem_buf(PAnsiChar(AnsiPem), pemLen);
   if Bio = nil then
     raise Exception.Create('BIO_new_mem_buf failed for certificate');
   try
@@ -329,18 +329,13 @@ begin
       AddedAny := False;
       Result := '';
 
-      var PrevCertCtx: PCCERT_CONTEXT := nil;
+      // CertEnumCertificatesInStore frees the context that it is given
       CertCtx := nil;
       while True do
       begin
         CertCtx := CertEnumCertificatesInStore(ImportStore, CertCtx);
         if CertCtx = nil then
           Break;
-
-        // Free the previous context
-        if PrevCertCtx <> nil then
-          CertFreeCertificateContext(PrevCertCtx);
-        PrevCertCtx := CertCtx;
 
         if not AddedAny then
         begin
@@ -349,13 +344,14 @@ begin
         end;
 
         if not CertAddCertificateContextToStore(TargetStore, CertCtx, CERT_STORE_ADD_REPLACE_EXISTING, nil) then
-          raise Exception.CreateFmt('CertAddCertificateContextToStore failed (%d)', [GetLastError]);
+        begin
+          var Error := GetLastError;
+          CertFreeCertificateContext(CertCtx);     // the loop ends here, so nothing else frees it
+          raise Exception.CreateFmt('CertAddCertificateContextToStore failed (%d)', [Error]);
+        end;
 
         AddedAny := True;
       end;
-      // Free the last context
-      if PrevCertCtx <> nil then
-        CertFreeCertificateContext(PrevCertCtx);
 
       if not AddedAny then
         raise Exception.Create('No certificates were imported from PFX');

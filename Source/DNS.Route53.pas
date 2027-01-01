@@ -17,7 +17,7 @@ uses
   DNS.Base;
 
 type
-  TRoute53DNSProvider = class(TBaseDNSProvider)
+  TRoute53DNSProvider = class(TRecordSetDNSProvider)
   private
     FAwsAccessKey: string;
     FAwsSecretKey: string;
@@ -30,8 +30,8 @@ type
 
     function EnsureTrailingDot(const S: string): string;
     function StripTrailingDot(const S: string): string;
-    function NormalizeRecordFqdn(const ARecordName, AZoneDomain: string): string;
-    function NormalizeRecordId(const ARecordName, AZoneDomain: string): string;
+    class function XmlEscape(const S: string): string; static;
+    function SetToXml(const ASet: TDNSRecordSet): string;
 
     function FindChildByLocalName(const AParent: IXMLNode; const ALocalName: string): IXMLNode;
     function GetChildTextByLocalName(const AParent: IXMLNode; const ALocalName: string): string;
@@ -53,6 +53,9 @@ type
     function GetRecordTypeString(AType: TDNSRecordType): string; override;
     function ParseRecordType(const ATypeStr: string): TDNSRecordType; override;
 
+    function LoadSets(const AZone: TDNSZone; const AName, AType: string): TArray<TDNSRecordSet>; override;
+    procedure ApplyChange(const AZone: TDNSZone; const ARemove, AAdd: TArray<TDNSRecordSet>); override;
+
   public
     constructor Create(const AAwsAccessKey, AAwsSecretKey: string; const ARegion: string = 'us-east-1'); reintroduce;
 
@@ -60,12 +63,6 @@ type
     function GetZone(const ADomain: string): TDNSZone; override;
     function CreateZone(const ADomain: string): TDNSZone; override;
     function DeleteZone(const ADomain: string): Boolean; override;
-
-    function ListRecords(const ADomain: string; ARecordType: TDNSRecordType = drtA): TObjectList<TDNSRecord>; override;
-    function GetRecord(const ADomain, ARecordId: string): TDNSRecord; override;
-    function CreateRecord(const ADomain: string; ARecord: TDNSRecord): TDNSRecord; override;
-    function UpdateRecord(const ADomain: string; ARecord: TDNSRecord): Boolean; override;
-    function DeleteRecord(const ADomain, ARecordId: string): Boolean; override;
   end;
 
 implementation
@@ -175,31 +172,9 @@ begin
     Delete(Result, Length(Result), 1);
 end;
 
-function TRoute53DNSProvider.NormalizeRecordFqdn(const ARecordName, AZoneDomain: string): string;
-var
-  Name: string;
-  Zone: string;
+class function TRoute53DNSProvider.XmlEscape(const S: string): string;
 begin
-  Zone := StripTrailingDot(AZoneDomain.Trim);
-  Name := ARecordName.Trim;
-
-  if (Name = '') or SameText(Name, '@') then
-    Result := Zone
-  else
-  begin
-    Name := StripTrailingDot(Name);
-    if Name.EndsWith(Zone, True) then
-      Result := Name
-    else
-      Result := Name + '.' + Zone;
-  end;
-
-  Result := EnsureTrailingDot(Result);
-end;
-
-function TRoute53DNSProvider.NormalizeRecordId(const ARecordName, AZoneDomain: string): string;
-begin
-  Result := StripTrailingDot(NormalizeRecordFqdn(ARecordName, AZoneDomain));
+  Result := S.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;');
 end;
 
 function TRoute53DNSProvider.FindChildByLocalName(const AParent: IXMLNode; const ALocalName: string): IXMLNode;
@@ -647,7 +622,7 @@ var
 begin
   Body :=
     '<CreateHostedZoneRequest xmlns="' + XmlNs + '">' +
-      '<Name>' + EnsureTrailingDot(StripTrailingDot(ADomain)) + '</Name>' +
+      '<Name>' + XmlEscape(EnsureTrailingDot(StripTrailingDot(ADomain))) + '</Name>' +
       '<CallerReference>' + TGuid.NewGuid.ToString + '</CallerReference>' +
     '</CreateHostedZoneRequest>';
 
@@ -688,219 +663,148 @@ begin
   end;
 end;
 
-function TRoute53DNSProvider.ListRecords(const ADomain: string; ARecordType: TDNSRecordType): TObjectList<TDNSRecord>;
+function TRoute53DNSProvider.LoadSets(const AZone: TDNSZone; const AName, AType: string): TArray<TDNSRecordSet>;
 var
-  Zone: TDNSZone;
   Doc: IXMLDocument;
-  Root: IXMLNode;
-  SetsNode: IXMLNode;
-  SetNode: IXMLNode;
-  I: Integer;
-  Rec: TDNSRecord;
-  NameText: string;
-  TypeText: string;
-  TtlText: string;
-  RecordsNode: IXMLNode;
-  RecordNode: IXMLNode;
-  ValueText: string;
-  ValueParts: TArray<string>;
+  Root, SetsNode, SetNode, Child, ValuesNode: IXMLNode;
+  I, J: Integer;
+  One: TDNSRecordSet;
+  Path, Query, NextName, NextType, NextId: string;
 begin
-  Result := TObjectList<TDNSRecord>.Create(True);
+  Result := nil;
+  Path := '/2013-04-01/hostedzone/' + AZone.Id + '/rrset';
+  Query := '';
+  if AName <> '' then
+  begin
+    // Where the list begins; it goes on after it
+    Query := '?name=' + EnsureTrailingDot(AName);
+    if AType <> '' then
+      Query := Query + '&type=' + AType;
+  end;
 
-  Zone := GetZone(ADomain);
-  try
-    Doc := ExecuteRequestXML(rmGET, '/2013-04-01/hostedzone/' + Zone.Id + '/rrset');
+  repeat
+    Doc := ExecuteRequestXML(rmGET, Path + Query);
+    if not Assigned(Doc) then
+      raise EDNSAPIException.Create('Route53 gave no answer to the list of records');
     Root := Doc.DocumentElement;
+
     SetsNode := FindChildByLocalName(Root, 'ResourceRecordSets');
-    if not Assigned(SetsNode) then
-      Exit;
+    if Assigned(SetsNode) then
+      for I := 0 to SetsNode.ChildNodes.Count - 1 do
+      begin
+        SetNode := SetsNode.ChildNodes[I];
+        if not SameText(SetNode.LocalName, 'ResourceRecordSet') then
+          Continue;
 
-    for I := 0 to SetsNode.ChildNodes.Count - 1 do
-    begin
-      SetNode := SetsNode.ChildNodes[I];
-      if not SameText(SetNode.LocalName, 'ResourceRecordSet') then
-        Continue;
-
-      NameText := StripTrailingDot(GetChildTextByLocalName(SetNode, 'Name'));
-      TypeText := GetChildTextByLocalName(SetNode, 'Type');
-      TtlText := GetChildTextByLocalName(SetNode, 'TTL');
-
-      Rec := TDNSRecord.Create;
-      try
-        Rec.Name := NameText;
-        Rec.RecordType := ParseRecordType(TypeText);
-        Rec.TTL := StrToIntDef(TtlText, 300);
-
-        RecordsNode := FindChildByLocalName(SetNode, 'ResourceRecords');
-        if Assigned(RecordsNode) then
+        One := Default(TDNSRecordSet);
+        for J := 0 to SetNode.ChildNodes.Count - 1 do
         begin
-          RecordNode := FindChildByLocalName(RecordsNode, 'ResourceRecord');
-          if Assigned(RecordNode) then
+          Child := SetNode.ChildNodes[J];
+          if Child.LocalName = 'Name' then
+            One.Name := StripTrailingDot(Child.Text).Replace('\052', '*')
+          else if Child.LocalName = 'Type' then
+            One.TypeName := Child.Text
+          else if Child.LocalName = 'TTL' then
+            One.TTL := StrToIntDef(Child.Text, 300)
+          else if Child.LocalName = 'ResourceRecords' then
           begin
-            ValueText := GetChildTextByLocalName(RecordNode, 'Value');
-
-            // Parse MX priority if present
-            if Rec.RecordType = drtMX then
+            for var K := 0 to Child.ChildNodes.Count - 1 do
             begin
-              ValueParts := ValueText.Split([' '], 2);
-              if Length(ValueParts) = 2 then
-              begin
-                Rec.Priority := StrToIntDef(ValueParts[0], 0);
-                Rec.Value := ValueParts[1];
-              end
-              else
-                Rec.Value := ValueText;
-            end
-            else
-              Rec.Value := ValueText;
-          end;
+              ValuesNode := Child.ChildNodes[K];
+              if SameText(ValuesNode.LocalName, 'ResourceRecord') then
+                One.Values := One.Values + [GetChildTextByLocalName(ValuesNode, 'Value')];
+            end;
+          end
+          else if Child.NodeType = ntElement then
+            One.Locked := True;            // AliasTarget, SetIdentifier, HealthCheckId...
         end;
 
-        // Filter
-        if (ARecordType = drtA) or (Rec.RecordType = ARecordType) then
-          Result.Add(Rec)
-        else
-          FreeAndNil(Rec);
-      except
-        FreeAndNil(Rec);
-        raise;
+        // All of a name are together
+        if (AName <> '') and not SameText(One.Name, AName) then
+          Exit;
+        if (AType = '') or SameText(One.TypeName, AType) then
+          Result := Result + [One];
       end;
-    end;
-  finally
-    FreeAndNil(Zone);
-  end;
-end;
 
-function TRoute53DNSProvider.CreateRecord(const ADomain: string; ARecord: TDNSRecord): TDNSRecord;
-const
-  XmlNs = 'https://route53.amazonaws.com/doc/2013-04-01/';
-var
-  Zone: TDNSZone;
-  Body: string;
-  RecordName: string;
-  RecordValue: string;
-begin
-  if not ValidateRecord(ARecord) then
-    raise EDNSException.Create('Invalid record');
-
-  Zone := GetZone(ADomain);
-  try
-    RecordName := NormalizeRecordFqdn(ARecord.Name, ADomain);
-
-    RecordValue := ARecord.Value;
-    if ARecord.RecordType = drtMX then
-      RecordValue := IntToStr(ARecord.Priority) + ' ' + RecordValue;
-    if ARecord.RecordType = drtTXT then
+    Query := '';
+    if SameText(GetChildTextByLocalName(Root, 'IsTruncated'), 'true') then
     begin
-      if (RecordValue <> '') and not (RecordValue.StartsWith('"') and RecordValue.EndsWith('"')) then
-        RecordValue := '"' + RecordValue + '"';
+      NextName := GetChildTextByLocalName(Root, 'NextRecordName');
+      NextType := GetChildTextByLocalName(Root, 'NextRecordType');
+      NextId := GetChildTextByLocalName(Root, 'NextRecordIdentifier');
+      if NextName = '' then
+        raise EDNSAPIException.Create('Route53 did not say where the list of records goes on');
+      Query := '?name=' + NextName.Replace('\052', '*') + '&type=' + NextType;
+      if NextId <> '' then
+        Query := Query + '&identifier=' + TNetEncoding.URL.Encode(NextId).Replace('+', '%20');
     end;
-
-    Body :=
-      '<ChangeResourceRecordSetsRequest xmlns="' + XmlNs + '">' +
-        '<ChangeBatch>' +
-          '<Changes>' +
-            '<Change>' +
-              '<Action>UPSERT</Action>' +
-              '<ResourceRecordSet>' +
-                '<Name>' + RecordName + '</Name>' +
-                '<Type>' + GetRecordTypeString(ARecord.RecordType) + '</Type>' +
-                '<TTL>' + IntToStr(ARecord.TTL) + '</TTL>' +
-                '<ResourceRecords>' +
-                  '<ResourceRecord><Value>' + RecordValue + '</Value></ResourceRecord>' +
-                '</ResourceRecords>' +
-              '</ResourceRecordSet>' +
-            '</Change>' +
-          '</Changes>' +
-        '</ChangeBatch>' +
-      '</ChangeResourceRecordSetsRequest>';
-
-    ExecuteRequestXML(rmPOST, '/2013-04-01/hostedzone/' + Zone.Id + '/rrset', Body);
-
-    Result := ARecord.Clone;
-    Result.Id := NormalizeRecordId(ARecord.Name, ADomain);
-  finally
-    FreeAndNil(Zone);
-  end;
+  until Query = '';
 end;
 
-function TRoute53DNSProvider.UpdateRecord(const ADomain: string; ARecord: TDNSRecord): Boolean;
+function TRoute53DNSProvider.SetToXml(const ASet: TDNSRecordSet): string;
+var
+  Value: string;
 begin
-  CreateRecord(ADomain, ARecord);
-  Result := True;
+  Result :=
+    '<ResourceRecordSet>' +
+      '<Name>' + XmlEscape(EnsureTrailingDot(ASet.Name)) + '</Name>' +
+      '<Type>' + XmlEscape(ASet.TypeName) + '</Type>' +
+      '<TTL>' + IntToStr(ASet.TTL) + '</TTL>' +
+      '<ResourceRecords>';
+  for Value in ASet.Values do
+    Result := Result + '<ResourceRecord><Value>' + XmlEscape(Value) + '</Value></ResourceRecord>';
+  Result := Result + '</ResourceRecords></ResourceRecordSet>';
 end;
 
-function TRoute53DNSProvider.DeleteRecord(const ADomain, ARecordId: string): Boolean;
+// One batch, which Route 53 does as a whole or not at all. A DELETE must name the set exactly as
+// it is, so the batch fails when someone else changed it in between.
+procedure TRoute53DNSProvider.ApplyChange(const AZone: TDNSZone; const ARemove, AAdd: TArray<TDNSRecordSet>);
 const
   XmlNs = 'https://route53.amazonaws.com/doc/2013-04-01/';
 var
-  Rec: TDNSRecord;
-  Zone: TDNSZone;
-  Body: string;
-  RecordName: string;
-  RecordValue: string;
-begin
-  Rec := GetRecord(ADomain, ARecordId);
-  try
-    Zone := GetZone(ADomain);
-    try
-      RecordName := EnsureTrailingDot(Rec.Name);
+  Changes: string;
+  One: TDNSRecordSet;
 
-      RecordValue := Rec.Value;
-      if Rec.RecordType = drtMX then
-        RecordValue := IntToStr(Rec.Priority) + ' ' + RecordValue;
-      if Rec.RecordType = drtTXT then
-      begin
-        if (RecordValue <> '') and not (RecordValue.StartsWith('"') and RecordValue.EndsWith('"')) then
-          RecordValue := '"' + RecordValue + '"';
-      end;
-
-      Body :=
-        '<ChangeResourceRecordSetsRequest xmlns="' + XmlNs + '">' +
-          '<ChangeBatch>' +
-            '<Changes>' +
-              '<Change>' +
-                '<Action>DELETE</Action>' +
-                '<ResourceRecordSet>' +
-                  '<Name>' + RecordName + '</Name>' +
-                  '<Type>' + GetRecordTypeString(Rec.RecordType) + '</Type>' +
-                  '<TTL>' + IntToStr(Rec.TTL) + '</TTL>' +
-                  '<ResourceRecords>' +
-                    '<ResourceRecord><Value>' + RecordValue + '</Value></ResourceRecord>' +
-                  '</ResourceRecords>' +
-                '</ResourceRecordSet>' +
-              '</Change>' +
-            '</Changes>' +
-          '</ChangeBatch>' +
-        '</ChangeResourceRecordSetsRequest>';
-
-      ExecuteRequestXML(rmPOST, '/2013-04-01/hostedzone/' + Zone.Id + '/rrset', Body);
-      Result := True;
-    finally
-     FreeAndNil(Zone);
-    end;
-  finally
-    FreeAndNil(Rec);
+  // A zone must always have its NS and SOA records, so those are replaced without a DELETE
+  function Kept(const ASet: TDNSRecordSet): Boolean;
+  var
+    Other: TDNSRecordSet;
+  begin
+    Result := False;
+    if SameText(ASet.TypeName, 'NS') or SameText(ASet.TypeName, 'SOA') then
+      for Other in AAdd do
+        Result := Result or Other.IsSame(ASet);
   end;
-end;
 
-function TRoute53DNSProvider.GetRecord(const ADomain, ARecordId: string): TDNSRecord;
-var
-  AllRecs: TObjectList<TDNSRecord>;
-  R: TDNSRecord;
-begin
-  AllRecs := ListRecords(ADomain);
-  try
-    for R in AllRecs do
-      if SameText(R.Name, ARecordId) then
-      begin
-        Result := R.Clone;
-        Exit;
-      end;
-  finally
-    FreeAndNil(AllRecs);
+  function Replaces(const ASet: TDNSRecordSet): Boolean;
+  var
+    Other: TDNSRecordSet;
+  begin
+    Result := False;
+    for Other in ARemove do
+      Result := Result or Other.IsSame(ASet) and Kept(Other);
   end;
-  raise EDNSRecordNotFound.Create('Record not found: ' + ARecordId);
+
+  procedure Add(const AAction: string; const ASet: TDNSRecordSet);
+  begin
+    Changes := Changes + '<Change><Action>' + AAction + '</Action>' + SetToXml(ASet) + '</Change>';
+  end;
+
+begin
+  Changes := '';
+  for One in ARemove do
+    if not Kept(One) then
+      Add('DELETE', One);
+  for One in AAdd do
+    if Replaces(One) then
+      Add('UPSERT', One)
+    else
+      Add('CREATE', One);
+
+  ExecuteRequestXML(rmPOST, '/2013-04-01/hostedzone/' + AZone.Id + '/rrset',
+    '<ChangeResourceRecordSetsRequest xmlns="' + XmlNs + '">' +
+      '<ChangeBatch><Changes>' + Changes + '</Changes></ChangeBatch>' +
+    '</ChangeResourceRecordSetsRequest>');
 end;
 
 end.

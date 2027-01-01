@@ -51,6 +51,14 @@ type
     function ToServiceName: string;
   end;
 
+  // The provider, kept by every task that uses it: choosing another one or closing the form
+  // does not take it away from a task that runs. One task uses it at a time.
+  IProviderLink = interface
+    procedure Use(const AWork: TProc<TBaseDNSProvider>);
+    procedure Close;
+    function IsClosed: Boolean;
+  end;
+
   TMainForm = class(TForm)
     MainLayout: TLayout;
     HeaderLayout: TLayout;
@@ -177,17 +185,21 @@ type
     procedure cmbRecordTypeChange(Sender: TObject);
     procedure RecordTypeFilterChange(Sender: TObject);
     procedure SearchButtonClick(Sender: TObject);
-    procedure RecordsListItemClick(const Sender: TObject; const AItem: TListViewItem);
     procedure ProviderComboBoxChange(Sender: TObject);
   private
-    FProvider: TBaseDNSProvider;
+    FProvider: IProviderLink;
     FCurrentProviderType: TDNSProviderType;
     FCurrentZone: string;
     FZones: TObjectList<TDNSZone>;
     FRecords: TObjectList<TDNSRecord>;
-    FEditingRecord: TDNSRecord;
-    FSelectedRecordIndex: Integer;
+    FEditingRecord: TDNSRecord;      // a copy, or nil for a new record
+    FStatusCount: Integer;
 
+    procedure SetProvider(AProvider: TBaseDNSProvider);
+    procedure RunTask(const AFailed: string; const AWork: TProc<TBaseDNSProvider>; const ADone: TProc);
+    procedure ShowRecordItem(ARecord: TDNSRecord);
+    function SelectedRecord: TDNSRecord;
+    procedure MigrateStoredCredentials;
     procedure DoHideSetupPanel(Sender: TObject);
     procedure DoHideZoneAddPanel(Sender: TObject);
     procedure DoHideRecordEditPanel(Sender: TObject);
@@ -225,9 +237,71 @@ var
 implementation
 
 uses
-  System.IOUtils, System.IniFiles;
+  System.IOUtils, System.IniFiles, System.SyncObjs, ApiKeyStore;
 
 {$R *.fmx}
+
+type
+  TProviderLink = class(TInterfacedObject, IProviderLink)
+  strict private
+    FProvider: TBaseDNSProvider;
+    FLock: TCriticalSection;
+    FClosed: Boolean;
+  public
+    constructor Create(AProvider: TBaseDNSProvider);
+    destructor Destroy; override;
+    procedure Use(const AWork: TProc<TBaseDNSProvider>);
+    procedure Close;
+    function IsClosed: Boolean;
+  end;
+
+constructor TProviderLink.Create(AProvider: TBaseDNSProvider);
+begin
+  inherited Create;
+  FProvider := AProvider;
+  FLock := TCriticalSection.Create;
+end;
+
+destructor TProviderLink.Destroy;
+begin
+  FProvider.Free;
+  FLock.Free;
+  inherited;
+end;
+
+procedure TProviderLink.Use(const AWork: TProc<TBaseDNSProvider>);
+begin
+  FLock.Enter;
+  try
+    AWork(FProvider);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+// Both in the main thread
+procedure TProviderLink.Close;
+begin
+  FClosed := True;
+end;
+
+function TProviderLink.IsClosed: Boolean;
+begin
+  Result := FClosed;
+end;
+
+const
+  // The names of the secrets in the key store, and where older versions had them in the INI file
+  SecretPrefix = 'DNSEditor.';
+  Secrets: array [0 .. 7, 0 .. 1] of string = (('Azure', 'ClientSecret'), ('Bunny', 'ApiKey'), ('Cloudflare', 'ApiKey'),
+    ('DigitalOcean', 'ApiKey'), ('Google', 'ApiKey'), ('Route53', 'ApiKey'), ('Ubiquiti', 'ApiKey'), ('Vultr', 'ApiKey'));
+
+function SecretSection(AType: TDNSProviderType): string;
+const
+  Sections: array [TDNSProviderType] of string = ('Azure', 'Bunny', 'Cloudflare', 'DigitalOcean', 'Google', 'Route53', 'Ubiquiti', 'Vultr');
+begin
+  Result := Sections[AType];
+end;
 
 procedure TMainForm.FormCreate(Sender: TObject);
 begin
@@ -235,7 +309,6 @@ begin
   FRecords := TObjectList<TDNSRecord>.Create(True);
 
   FProvider := nil;
-  FSelectedRecordIndex := -1;
 
   InitializeRecordTypes;
   InitializeProviders;
@@ -246,9 +319,56 @@ end;
 
 procedure TMainForm.FormDestroy(Sender: TObject);
 begin
-  FreeAndNil(FProvider);
+  SetProvider(nil);
+  FreeAndNil(FEditingRecord);
   FreeAndNil(FZones);
   FreeAndNil(FRecords);
+end;
+
+// What a task of the former provider still brings is not shown any more
+procedure TMainForm.SetProvider(AProvider: TBaseDNSProvider);
+begin
+  if FProvider <> nil then
+    FProvider.Close;
+  FProvider := nil;
+  if AProvider <> nil then
+    FProvider := TProviderLink.Create(AProvider);
+end;
+
+// AWork runs in a thread and must not touch the form; ADone runs in the main thread after it
+procedure TMainForm.RunTask(const AFailed: string; const AWork: TProc<TBaseDNSProvider>; const ADone: TProc);
+var
+  Link: IProviderLink;
+begin
+  Link := FProvider;
+  if Link = nil then
+    Exit;
+
+  TTask.Run(
+    procedure
+    var
+      Error: string;
+    begin
+      Error := '';
+      try
+        Link.Use(AWork);
+      except
+        on E: Exception do
+          Error := IfThen(E.Message <> '', E.Message, E.ClassName);
+      end;
+
+      TThread.Queue(nil,
+        procedure
+        begin
+          if Link.IsClosed then
+            Exit;                    // the form is gone, or has another provider
+          ClearStatus;
+          if Error <> '' then
+            ShowError(AFailed + ': ' + Error)
+          else
+            ADone();
+        end);
+    end);
 end;
 
 function TMainForm.ProviderNameToType(const AName: string): TDNSProviderType;
@@ -332,24 +452,25 @@ begin
 end;
 
 function TMainForm.CreateProviderFromCurrentSettings: Boolean;
+var
+  Provider: TBaseDNSProvider;
 begin
-  Result := False;
-  FreeAndNil(FProvider);
+  Provider := nil;
 
   case FCurrentProviderType of
     dpDigitalOcean:
-      FProvider := TDigitalOceanDNSProvider.Create(ApiKeyEdit.Text);
+      Provider := TDigitalOceanDNSProvider.Create(ApiKeyEdit.Text);
 
     dpVultr:
-      FProvider := TVultrDNSProvider.Create(ApiKeyEdit.Text, '');
+      Provider := TVultrDNSProvider.Create(ApiKeyEdit.Text, '');
     dpBunny:
-      FProvider := TBunnyDNSProvider.Create(ApiKeyEdit.Text, '');
+      Provider := TBunnyDNSProvider.Create(ApiKeyEdit.Text, '');
     dpCloudflare:
-      FProvider := TCloudflareDNSProvider.Create(ApiKeyEdit.Text, '');
+      Provider := TCloudflareDNSProvider.Create(ApiKeyEdit.Text, '');
     dpGoogle:
-      FProvider := TGoogleDNSProvider.Create(ApiKeyEdit.Text, '');
+      Provider := TGoogleDNSProvider.Create(ApiKeyEdit.Text, '');
     dpAzure:
-      FProvider := TAzureDNSProvider.Create(
+      Provider := TAzureDNSProvider.Create(
         AzureTenantIdEdit.Text,
         AzureClientIdEdit.Text,
         AzureClientSecretEdit.Text,
@@ -358,7 +479,8 @@ begin
       );
   end;
 
-  Result := FProvider <> nil;
+  SetProvider(Provider);
+  Result := Provider <> nil;
 end;
 
 function TMainForm.GetApiKeyPath: string;
@@ -366,11 +488,47 @@ begin
   Result := TPath.Combine(TPath.GetHomePath, 'digitalocean_dns_config.ini');
 end;
 
+// Older versions had the keys in the INI file, where anything that runs can read them
+procedure TMainForm.MigrateStoredCredentials;
+var
+  Ini: TIniFile;
+  I: Integer;
+  Value: string;
+begin
+  if not FileExists(GetApiKeyPath) then
+    Exit;
+  Ini := TIniFile.Create(GetApiKeyPath);
+  try
+    for I := 0 to High(Secrets) do
+    begin
+      Value := Ini.ReadString(Secrets[I, 0], Secrets[I, 1], '');
+      if Value <> '' then
+      begin
+        TApiKeyStore.GetInstance.SaveApiKey(SecretPrefix + Secrets[I, 0], Value);
+        // Out of the file only when it can be read back
+        if TApiKeyStore.GetInstance.LoadApiKey(SecretPrefix + Secrets[I, 0]) <> Value then
+          raise EApiKeyStore.Create('The key store did not keep a key');
+      end;
+      if Ini.ValueExists(Secrets[I, 0], Secrets[I, 1]) then
+        Ini.DeleteKey(Secrets[I, 0], Secrets[I, 1]);
+    end;
+  finally
+    FreeAndNil(Ini);
+  end;
+end;
+
 procedure TMainForm.LoadApiKey;
 var
   Ini: TIniFile;
   ProviderName: string;
 begin
+  try
+    MigrateStoredCredentials;
+  except
+    on E: Exception do
+      ShowError('The stored keys could not be moved to the key store: ' + E.Message);
+  end;
+
   if not FileExists(GetApiKeyPath) then
   begin
     ProviderComboBox.ItemIndex := -1;
@@ -392,7 +550,7 @@ begin
 
     // Set dropdown
     FCurrentProviderType := ProviderNameToType(ProviderName);
-    ProviderComboBox.ItemIndex := Ord(FCurrentProviderType);
+    ProviderComboBox.ItemIndex := ProviderComboBox.Items.IndexOf(FCurrentProviderType.ToServiceName);
 
     // Load saved credentials
     LoadStoredCredentialsForCurrentProvider;
@@ -415,33 +573,23 @@ end;
 procedure TMainForm.SaveApiKey;
 var
   Ini: TIniFile;
+  Secret: string;
 begin
   Ini := TIniFile.Create(GetApiKeyPath);
   try
     Ini.WriteString('General', 'Provider', FCurrentProviderType.ToServiceName);
 
-    case FCurrentProviderType of
-      dpRoute53:
-        Ini.WriteString('Route53', 'ApiKey', ApiKeyEdit.Text);
-      dpCloudflare:
-        Ini.WriteString('Cloudflare', 'ApiKey', ApiKeyEdit.Text);
-      dpDigitalOcean:
-        Ini.WriteString('DigitalOcean', 'ApiKey', ApiKeyEdit.Text);
-
-      dpVultr:
-        Ini.WriteString('Vultr', 'ApiKey', ApiKeyEdit.Text);
-
-      dpGoogle:
-        Ini.WriteString('Google', 'ApiKey', ApiKeyEdit.Text);
-      dpAzure:
-        begin
-          Ini.WriteString('Azure', 'TenantId',       AzureTenantIdEdit.Text);
-          Ini.WriteString('Azure', 'ClientId',       AzureClientIdEdit.Text);
-          Ini.WriteString('Azure', 'ClientSecret',   AzureClientSecretEdit.Text);
-          Ini.WriteString('Azure', 'SubscriptionId', AzureSubscriptionIdEdit.Text);
-          Ini.WriteString('Azure', 'ResourceGroup',  AzureResourceGroupEdit.Text);
-        end;
-    end;
+    if FCurrentProviderType = dpAzure then
+    begin
+      Ini.WriteString('Azure', 'TenantId',       AzureTenantIdEdit.Text);
+      Ini.WriteString('Azure', 'ClientId',       AzureClientIdEdit.Text);
+      Ini.WriteString('Azure', 'SubscriptionId', AzureSubscriptionIdEdit.Text);
+      Ini.WriteString('Azure', 'ResourceGroup',  AzureResourceGroupEdit.Text);
+      Secret := AzureClientSecretEdit.Text;
+    end
+    else
+      Secret := ApiKeyEdit.Text;
+    TApiKeyStore.GetInstance.SaveApiKey(SecretPrefix + SecretSection(FCurrentProviderType), Secret);
   finally
     Ini.Free;
   end;
@@ -470,31 +618,29 @@ end;
 procedure TMainForm.LoadStoredCredentialsForCurrentProvider;
 var
   Ini: TIniFile;
+  Secret: string;
 begin
+  Secret := '';
+  try
+    Secret := TApiKeyStore.GetInstance.LoadApiKey(SecretPrefix + SecretSection(FCurrentProviderType));
+  except
+    on E: Exception do
+      ShowError('The stored key could not be read: ' + E.Message);
+  end;
+
+  if FCurrentProviderType <> dpAzure then
+  begin
+    ApiKeyEdit.Text := Secret;
+    Exit;
+  end;
+
   Ini := TIniFile.Create(GetApiKeyPath);
   try
-    case FCurrentProviderType of
-      dpBunny:
-        ApiKeyEdit.Text := Ini.ReadString('Bunny', 'ApiKey', '');
-      dpCloudflare:
-        ApiKeyEdit.Text := Ini.ReadString('Cloudeflare', 'ApiKey', '');
-      dpRoute53:
-        ApiKeyEdit.Text := Ini.ReadString('Route53', 'ApiKey', '');
-      dpDigitalOcean:
-        ApiKeyEdit.Text := Ini.ReadString('DigitalOcean', 'ApiKey', '');
-
-      dpVultr:
-        ApiKeyEdit.Text := Ini.ReadString('Vultr', 'ApiKey', '');
-
-      dpAzure:
-      begin
-        AzureTenantIdEdit.Text       := Ini.ReadString('Azure', 'TenantId', '');
-        AzureClientIdEdit.Text       := Ini.ReadString('Azure', 'ClientId', '');
-        AzureClientSecretEdit.Text   := Ini.ReadString('Azure', 'ClientSecret', '');
-        AzureSubscriptionIdEdit.Text := Ini.ReadString('Azure', 'SubscriptionId', '');
-        AzureResourceGroupEdit.Text  := Ini.ReadString('Azure', 'ResourceGroup', '');
-      end;
-    end;
+    AzureTenantIdEdit.Text       := Ini.ReadString('Azure', 'TenantId', '');
+    AzureClientIdEdit.Text       := Ini.ReadString('Azure', 'ClientId', '');
+    AzureClientSecretEdit.Text   := Secret;
+    AzureSubscriptionIdEdit.Text := Ini.ReadString('Azure', 'SubscriptionId', '');
+    AzureResourceGroupEdit.Text  := Ini.ReadString('Azure', 'ResourceGroup', '');
   finally
     FreeAndNil(Ini);
   end;
@@ -568,11 +714,13 @@ begin
     end;
   end;
 
-  // Save credentials to INI
-  SaveApiKey;
-
-  // remove old provider
-  FreeAndNil(FProvider);
+  try
+    SaveApiKey;
+  except
+    // It can be used all the same, for as long as the program runs
+    on E: Exception do
+      ShowError('The key could not be stored: ' + E.Message);
+  end;
 
   // create correct provider
   if not CreateProviderFromCurrentSettings then
@@ -616,54 +764,35 @@ begin
 end;
 
 procedure TMainForm.LoadZones;
+var
+  Zones: TObjectList<TDNSZone>;
 begin
   if FProvider = nil then Exit;
 
   SetStatus('Loading zones...', True);
+  Zones := nil;
 
-  TTask.Run(
+  RunTask('Failed to load zones',
+    procedure(AProvider: TBaseDNSProvider)
+    begin
+      Zones := AProvider.ListZones;
+    end,
     procedure
     var
-      Zones: TObjectList<TDNSZone>;
-
+      Item: TListViewItem;
+      Zone: TDNSZone;
     begin
-      try
-        Zones := FProvider.ListZones;
-        try
-          TThread.Synchronize(nil,
-            procedure
-            var
-              Item: TListViewItem;
-            begin
-              ZonesList.Items.Clear;
-              FZones.Clear;
-              var    Zone: TDNSZone;
-              for Zone in Zones do
-              begin
-                Item := ZonesList.Items.Add;
-                Item.Text := Zone.Domain;
-                Item.Detail := Format('Created: %s',
-                  [DateTimeToStr(Zone.CreatedAt)]);
-                Item.ButtonText := 'Manage';
-                FZones.Add(Zone);
-              end;
-
-              ClearStatus;
-              SetStatus(Format('Loaded %d zones', [Zones.Count]));
-            end);
-        finally
-        end;
-      except
-        on E: Exception do
-        begin
-          TThread.Synchronize(nil,
-            procedure
-            begin
-              ClearStatus;
-              ShowError('Failed to load zones: ' + E.Message);
-            end);
-        end;
+      ZonesList.Items.Clear;
+      FreeAndNil(FZones);
+      FZones := Zones;
+      for Zone in FZones do
+      begin
+        Item := ZonesList.Items.Add;
+        Item.Text := Zone.Domain;
+        Item.Detail := Format('Created: %s', [DateTimeToStr(Zone.CreatedAt)]);
+        Item.ButtonText := 'Manage';
       end;
+      SetStatus(Format('Loaded %d zones', [FZones.Count]));
     end);
 end;
 
@@ -715,35 +844,15 @@ begin
   SetStatus('Creating zone...', True);
   HideZoneAddPanel;
 
-  TTask.Run(
-    procedure
-    var
-      NewZone: TDNSZone;
+  RunTask('Failed to create zone',
+    procedure(AProvider: TBaseDNSProvider)
     begin
-      try
-        NewZone := FProvider.CreateZone(DomainName);
-        try
-          TThread.Synchronize(nil,
-            procedure
-            begin
-              ClearStatus;
-              SetStatus('Zone created successfully');
-              LoadZones;
-            end);
-        finally
-          NewZone.Free;
-        end;
-      except
-        on E: Exception do
-        begin
-          TThread.Synchronize(nil,
-            procedure
-            begin
-              ClearStatus;
-              ShowError('Failed to create zone: ' + E.Message);
-            end);
-        end;
-      end;
+      AProvider.CreateZone(DomainName).Free;
+    end,
+    procedure
+    begin
+      SetStatus('Zone created successfully');
+      LoadZones;
     end);
 end;
 
@@ -760,52 +869,37 @@ begin
 end;
 
 procedure TMainForm.btnDeleteZoneClick(Sender: TObject);
+var
+  ZoneName: string;
 begin
-  if ZonesList.Selected = nil then
+  if (ZonesList.Selected = nil) or (ZonesList.Selected.Index >= FZones.Count) then
   begin
     ShowError('Please select a zone to delete');
     Exit;
   end;
 
-  TDialogService.MessageDialog('Are you sure you want to delete this zone?',
+  // Taken now: the list may be another by the time of the answer
+  ZoneName := FZones[ZonesList.Selected.Index].Domain;
+
+  TDialogService.MessageDialog(Format('Are you sure you want to delete the zone %s and all its records?', [ZoneName]),
     TMsgDlgType.mtConfirmation, [TMsgDlgBtn.mbYes, TMsgDlgBtn.mbNo],
     TMsgDlgBtn.mbNo, 0,
     procedure(const AResult: TModalResult)
     begin
-      if AResult = mrYes then
-      begin
-        SetStatus('Deleting zone...', True);
-
-        TTask.Run(
-          procedure
-          var
-            ZoneName: string;
-          begin
-            ZoneName := FZones[ZonesList.Selected.Index].Domain;
-            try
-              if FProvider.DeleteZone(ZoneName) then
-              begin
-                TThread.Synchronize(nil,
-                  procedure
-                  begin
-                    ClearStatus;
-                    SetStatus('Zone deleted successfully');
-                    LoadZones;
-                  end);
-              end;
-            except
-              on E: Exception do
-              begin
-                TThread.Synchronize(nil,
-                  procedure
-                  begin
-                    ClearStatus;
-                    ShowError('Failed to delete zone: ' + E.Message);
-                  end);
-              end;
-            end;
-          end);
-      end;
+      if AResult <> mrYes then
+        Exit;
+      SetStatus('Deleting zone...', True);
+      RunTask('Failed to delete zone',
+        procedure(AProvider: TBaseDNSProvider)
+        begin
+          if not AProvider.DeleteZone(ZoneName) then
+            raise EDNSException.Create('The provider did not delete it');
+        end,
+        procedure
+        begin
+          SetStatus('Zone deleted successfully');
+          LoadZones;
+        end);
     end);
 end;
 
@@ -815,59 +909,59 @@ begin
 end;
 
 procedure TMainForm.LoadRecords(const AZone: string);
+var
+  Records: TObjectList<TDNSRecord>;
+  Zone: string;
 begin
   if FProvider = nil then Exit;
 
-  FCurrentZone := AZone;
-  CurrentZoneLabel.Text := 'Zone: ' + AZone;
-  SetStatus('Loading records for ' + AZone + '...', True);
+  Zone := AZone;
+  FCurrentZone := Zone;
+  CurrentZoneLabel.Text := 'Zone: ' + Zone;
+  SetStatus('Loading records for ' + Zone + '...', True);
 
-  TTask.Run(
-    procedure
-    var
-      Records: TObjectList<TDNSRecord>;
+  // Those of another zone must not stand under this one's name, where they could be edited
+  RecordsList.Items.Clear;
+  FRecords.Clear;
+  Records := nil;
 
+  RunTask('Failed to load records',
+    procedure(AProvider: TBaseDNSProvider)
     begin
-      try
-        Records := FProvider.ListRecords(AZone);
-        try
-          TThread.Synchronize(nil,
-            procedure
-            var
-              Item: TListViewItem;
-            begin
-              RecordsList.Items.Clear;
-              FRecords.Clear;
-              var Rec: TDNSRecord;
-              for Rec in Records do
-              begin
-                Item := RecordsList.Items.Add;
-                Item.Text := Format('%s %s.%s',
-                  [Rec.RecordType.ToString, Rec.Name, AZone]);
-                Item.Detail := Format('Value: %s | TTL: %d',
-                  [Rec.Value, Rec.TTL]);
-                Item.TagObject := Rec;
-                FRecords.Add(Rec);
-              end;
-
-              TabControl.ActiveTab := TabRecords;
-              ClearStatus;
-              SetStatus(Format('Loaded %d records', [Records.Count]));
-            end);
-        finally
-        end;
-      except
-        on E: Exception do
-        begin
-          TThread.Synchronize(nil,
-            procedure
-            begin
-              ClearStatus;
-              ShowError('Failed to load records: ' + E.Message);
-            end);
-        end;
+      Records := AProvider.ListRecords(Zone);
+    end,
+    procedure
+    begin
+      if Zone <> FCurrentZone then
+      begin
+        FreeAndNil(Records);         // another zone was chosen in the meantime
+        Exit;
       end;
+      RecordsList.Items.Clear;
+      FreeAndNil(FRecords);
+      FRecords := Records;
+      FilterRecords;
+      TabControl.ActiveTab := TabRecords;
+      SetStatus(Format('Loaded %d records', [FRecords.Count]));
     end);
+end;
+
+procedure TMainForm.ShowRecordItem(ARecord: TDNSRecord);
+var
+  Item: TListViewItem;
+begin
+  Item := RecordsList.Items.Add;
+  Item.Text := Format('%s %s.%s', [ARecord.RecordType.ToString, ARecord.Name, FCurrentZone]);
+  Item.Detail := Format('Value: %s | TTL: %d', [ARecord.Value, ARecord.TTL]);
+  Item.TagObject := ARecord;
+end;
+
+// The list shows only some of FRecords when there is a filter, so an index is of no use
+function TMainForm.SelectedRecord: TDNSRecord;
+begin
+  Result := nil;
+  if RecordsList.Selected <> nil then
+    Result := TListViewItem(RecordsList.Selected).TagObject as TDNSRecord;
 end;
 
 procedure TMainForm.btnRefreshRecordsClick(Sender: TObject);
@@ -888,69 +982,60 @@ end;
 
 procedure TMainForm.btnEditRecordClick(Sender: TObject);
 begin
-  if RecordsList.Selected = nil then
+  if SelectedRecord = nil then
   begin
     ShowError('Please select a record to edit');
     Exit;
   end;
 
-  if RecordsList.Selected.Index < FRecords.Count then
-    ShowRecordEditPanel(FRecords[RecordsList.Selected.Index]);
+  ShowRecordEditPanel(SelectedRecord);
 end;
 
 procedure TMainForm.btnDeleteRecordClick(Sender: TObject);
+var
+  Chosen: TDNSRecord;
+  RecordId, Zone: string;
 begin
-  if RecordsList.Selected = nil then
+  Chosen := SelectedRecord;
+  if Chosen = nil then
   begin
     ShowError('Please select a record to delete');
     Exit;
   end;
 
-  TDialogService.MessageDialog('Are you sure you want to delete this record?',
+  // Taken now: the list may be another by the time of the answer
+  RecordId := Chosen.Id;
+  Zone := FCurrentZone;
+
+  TDialogService.MessageDialog(Format('Are you sure you want to delete this record of %s?'#13#10#13#10'%s  %s'#13#10'%s',
+      [Zone, Chosen.RecordType.ToString, Chosen.Name, Chosen.Value]),
     TMsgDlgType.mtConfirmation, [TMsgDlgBtn.mbYes, TMsgDlgBtn.mbNo],
     TMsgDlgBtn.mbNo, 0,
     procedure(const AResult: TModalResult)
     begin
-      if AResult = mrYes then
-      begin
-        SetStatus('Deleting record...', True);
-
-        TTask.Run(
-          procedure
-          var
-            RecordId: string;
-          begin
-            RecordId := FRecords[RecordsList.Selected.Index].Id;
-            try
-              if FProvider.DeleteRecord(FCurrentZone, RecordId) then
-              begin
-                TThread.Synchronize(nil,
-                  procedure
-                  begin
-                    ClearStatus;
-                    SetStatus('Record deleted successfully');
-                    LoadRecords(FCurrentZone);
-                  end);
-              end;
-            except
-              on E: Exception do
-              begin
-                TThread.Synchronize(nil,
-                  procedure
-                  begin
-                    ClearStatus;
-                    ShowError('Failed to delete record: ' + E.Message);
-                  end);
-              end;
-            end;
-          end);
-      end;
+      if AResult <> mrYes then
+        Exit;
+      SetStatus('Deleting record...', True);
+      RunTask('Failed to delete record',
+        procedure(AProvider: TBaseDNSProvider)
+        begin
+          if not AProvider.DeleteRecord(Zone, RecordId) then
+            raise EDNSException.Create('The provider did not delete it');
+        end,
+        procedure
+        begin
+          SetStatus('Record deleted successfully');
+          if Zone = FCurrentZone then
+            LoadRecords(Zone);
+        end);
     end);
 end;
 
 procedure TMainForm.ShowRecordEditPanel(ARecord: TDNSRecord);
 begin
-  FEditingRecord := ARecord;
+  FreeAndNil(FEditingRecord);
+  if ARecord <> nil then
+    FEditingRecord := ARecord.Clone;     // the list may be loaded again while the panel is open
 
   if ARecord = nil then
   begin
@@ -1042,7 +1127,11 @@ procedure TMainForm.btnSaveRecordClick(Sender: TObject);
 var
   NewRecord: TDNSRecord;
   IsNew: Boolean;
+  Zone: string;
 begin
+  if FProvider = nil then
+    Exit;
+
   NewRecord := TDNSRecord.Create;
   try
     IsNew := FEditingRecord = nil;
@@ -1066,49 +1155,33 @@ begin
       Exit;
     end;
 
+    Zone := FCurrentZone;
     SetStatus('Saving record...', True);
     HideRecordEditPanel;
 
-    TTask.Run(
-      procedure
-      var
-        Success: Boolean;
-        ResultRecord: TDNSRecord;
+    // From here on the record is the task's, which frees it
+    var Saved := NewRecord;
+    NewRecord := nil;
+    RunTask('Failed to save record',
+      procedure(AProvider: TBaseDNSProvider)
       begin
         try
           if IsNew then
-          begin
-            ResultRecord := FProvider.CreateRecord(FCurrentZone, NewRecord);
-            ResultRecord.Free;
-            Success := True;
-          end
-          else
-            Success := FProvider.UpdateRecord(FCurrentZone, NewRecord);
-
-          if Success then
-          begin
-            TThread.Synchronize(nil,
-              procedure
-              begin
-                ClearStatus;
-                if IsNew then
-                  SetStatus('Record created successfully')
-                else
-                  SetStatus('Record updated successfully');
-                LoadRecords(FCurrentZone);
-              end);
-          end;
-        except
-          on E: Exception do
-          begin
-            TThread.Synchronize(nil,
-              procedure
-              begin
-                ClearStatus;
-                ShowError('Failed to save record: ' + E.Message);
-              end);
-          end;
+            AProvider.CreateRecord(Zone, Saved).Free
+          else if not AProvider.UpdateRecord(Zone, Saved) then
+            raise EDNSException.Create('The provider did not change it');
+        finally
+          Saved.Free;
         end;
+      end,
+      procedure
+      begin
+        if IsNew then
+          SetStatus('Record created successfully')
+        else
+          SetStatus('Record updated successfully');
+        if Zone = FCurrentZone then
+          LoadRecords(Zone);
       end);
   finally
     NewRecord.Free;
@@ -1135,7 +1208,6 @@ var
   SearchText: string;
   FilterType: TDNSRecordType;
   HasFilter: Boolean;
-  Item: TListViewItem;
   Rec: TDNSRecord;
   I: Integer;
 begin
@@ -1159,19 +1231,8 @@ begin
        (not ContainsText(LowerCase(Rec.Value), SearchText)) then
       Continue;
 
-    Item := RecordsList.Items.Add;
-    Item.Text := Format('%s %s.%s',
-      [Rec.RecordType.ToString, Rec.Name, FCurrentZone]);
-    Item.Detail := Format('Value: %s | TTL: %d',
-      [Rec.Value, Rec.TTL]);
-    Item.TagObject := Rec;
+    ShowRecordItem(Rec);
   end;
-end;
-
-procedure TMainForm.RecordsListItemClick(const Sender: TObject;
-  const AItem: TListViewItem);
-begin
-  FSelectedRecordIndex := AItem.Index;
 end;
 
 procedure TMainForm.SetStatus(const AMessage: string; AShowActivity: Boolean);
@@ -1182,18 +1243,29 @@ begin
 end;
 
 procedure TMainForm.ClearStatus;
+var
+  Link: IProviderLink;
+  Count: Integer;
 begin
   ActivityIndicator.Visible := False;
   ActivityIndicator.Enabled := False;
+
+  Link := FProvider;
+  if Link = nil then
+    Exit;
+  Inc(FStatusCount);
+  Count := FStatusCount;
 
   TThread.CreateAnonymousThread(
     procedure
     begin
       Sleep(3000);
-      TThread.Synchronize(nil,
+      TThread.Queue(nil,
         procedure
         begin
-          StatusLabel.Text := '';
+          // Not when the form is gone, or a later message has its own time
+          if not Link.IsClosed and (Count = FStatusCount) and not ActivityIndicator.Visible then
+            StatusLabel.Text := '';
         end);
     end).Start;
 end;

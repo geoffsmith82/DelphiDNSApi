@@ -293,6 +293,7 @@ var
   LResponse: TJSONValue;
   LDomainObj: TJSONObject;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := nil;
   LResponse := ExecuteRequest(rmGET, '/domains/' + ADomain);
   try
@@ -341,6 +342,7 @@ function TDigitalOceanDNSProvider.DeleteZone(const ADomain: string): Boolean;
 var
   LResponse: TJSONValue;
 begin
+  CheckPathPart(ADomain, 'domain');
   LResponse := ExecuteRequest(rmDELETE, '/domains/' + ADomain);
   try
     // DO returns 204 No Content on success; if ExecuteRequest didn't raise,
@@ -365,6 +367,7 @@ var
   LMeta: TJSONObject;
   LResource: string;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := TObjectList<TDNSRecord>.Create(True);
   try
     LPage := 1;
@@ -395,7 +398,8 @@ begin
               begin
                 LRec := ParseRecord(TJSONObject(LRecordVal));
 
-                if (ARecordType = drtA) or (LRec.RecordType = ARecordType) then
+                if HasKnownRecordType(TJSONObject(LRecordVal)) and
+                   ((ARecordType = drtA) or (LRec.RecordType = ARecordType)) then
                 begin
                   Result.Add(LRec);
                   Inc(LFetched);
@@ -432,6 +436,8 @@ var
   LResponse: TJSONValue;
   LObj: TJSONObject;
 begin
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecordId, 'record id');
   Result := nil;
   LResponse := ExecuteRequest(rmGET, Format('/domains/%s/records/%s', [ADomain, ARecordId]));
   try
@@ -452,6 +458,7 @@ var
   LResponse: TJSONValue;
   LObj: TJSONObject;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := nil;
   LBody := RecordToJSON(ARecord);
   try
@@ -478,6 +485,8 @@ var
   LResponse: TJSONValue;
   LResource: string;
 begin
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecord.Id, 'record id');
   if ARecord.Id = '' then
     raise EDNSException.Create('Record Id must be set for update');
 
@@ -501,6 +510,8 @@ var
   LResponse: TJSONValue;
   LResource: string;
 begin
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecordId, 'record id');
   LResource := Format('/domains/%s/records/%s', [ADomain, ARecordId]);
   LResponse := ExecuteRequest(rmDELETE, LResource);
   try

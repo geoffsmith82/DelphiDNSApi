@@ -6,14 +6,14 @@ uses
   System.SysUtils, System.Classes;
 
 type
+  EApiKeyStore = class(Exception);
+
   TApiKeyStore = class
   private
     class var FInstance: TApiKeyStore;
-    constructor Create; virtual;
-    destructor Destroy; override;
     class destructor Destroy;
   public
-
+    constructor Create; virtual;
 
     // Saves an API key with a specified name
     procedure SaveApiKey(const Name, ApiKey: string); virtual; abstract;
@@ -38,23 +38,10 @@ implementation
 uses
   ApiKeyStore.Windows; // Platform-specific unit for Windows
 {$ENDIF}
-{$IFDEF ANDROID}
-uses
-  ApiKeyStore.Android; // Platform-specific unit for Android
-{$ENDIF}
-{$IFDEF MACOS}
-uses
-  ApiKeyStore.OSX; // Platform-specific unit for Android
-{$ENDIF}
 
 constructor TApiKeyStore.Create;
 begin
   inherited Create;
-end;
-
-destructor TApiKeyStore.Destroy;
-begin
-  inherited Destroy;
 end;
 
 class destructor TApiKeyStore.Destroy;
@@ -68,12 +55,8 @@ begin
   begin
     {$IFDEF MSWINDOWS}
     FInstance := TWindowsApiKeyStore.Create;
-    {$ENDIF}
-    {$IFDEF ANDROID}
-    FInstance := TAndroidApiKeyStore.Create;
-    {$ENDIF}
-    {$IFDEF MACOS}
-    FInstance := TApiKeyStoreOSX.Create;
+    {$ELSE}
+    raise EApiKeyStore.Create('There is no secure key store for this platform');
     {$ENDIF}
   end;
   Result := FInstance;

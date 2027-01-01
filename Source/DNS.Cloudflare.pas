@@ -291,6 +291,7 @@ var
   LZoneObj: TJSONObject;
   LResource: string;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := nil;
   LResource := Format('/zones?name=%s&per_page=1', [ADomain]);
   LResponse := ExecuteRequest(rmGET, LResource);
@@ -349,6 +350,7 @@ var
   LObj: TJSONObject;
   LSuccess: Boolean;
 begin
+  CheckPathPart(ADomain, 'domain');
   LZoneId := GetZoneId(ADomain);
   if LZoneId = '' then
     raise EDNSZoneNotFound.CreateFmt('Zone "%s" not found', [ADomain]);
@@ -379,6 +381,7 @@ var
   LResource: string;
   LInfo: TJSONObject;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := TObjectList<TDNSRecord>.Create(True);
   try
     LZoneId := GetZoneId(ADomain);
@@ -412,7 +415,8 @@ begin
                 LRecord := ParseRecord(TJSONObject(LRecVal));
 
                 // Extra guard in case API-side filter is not enough
-                if (ARecordType = drtA) or (LRecord.RecordType = ARecordType) then
+                if HasKnownRecordType(TJSONObject(LRecVal)) and
+                   ((ARecordType = drtA) or (LRecord.RecordType = ARecordType)) then
                   Result.Add(LRecord)
                 else
                   FreeAndNil(LRecord);
@@ -444,6 +448,8 @@ var
   LResponse: TJSONValue;
   LObj, LRecObj: TJSONObject;
 begin
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecordId, 'record id');
   LZoneId := GetZoneId(ADomain);
   if LZoneId = '' then
     raise EDNSZoneNotFound.CreateFmt('Zone "%s" not found', [ADomain]);
@@ -472,6 +478,7 @@ var
   LResponse: TJSONValue;
   LObj, LRecObj: TJSONObject;
 begin
+  CheckPathPart(ADomain, 'domain');
   LZoneId := GetZoneId(ADomain);
   if LZoneId = '' then
     raise EDNSZoneNotFound.CreateFmt('Zone "%s" not found', [ADomain]);
@@ -507,6 +514,8 @@ var
   LObj: TJSONObject;
   LSuccess: Boolean;
 begin
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecord.Id, 'record id');
   LZoneId := GetZoneId(ADomain);
   if LZoneId = '' then
     raise EDNSZoneNotFound.CreateFmt('Zone "%s" not found', [ADomain]);
@@ -541,6 +550,8 @@ var
   LObj: TJSONObject;
   LSuccess: Boolean;
 begin
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecordId, 'record id');
   LZoneId := GetZoneId(ADomain);
   if LZoneId = '' then
     raise EDNSZoneNotFound.CreateFmt('Zone "%s" not found', [ADomain]);

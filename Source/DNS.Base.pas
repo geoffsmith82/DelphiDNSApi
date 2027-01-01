@@ -111,6 +111,11 @@ type
   protected
     function GetRecordTypeString(AType: TDNSRecordType): string; virtual;
     function ParseRecordType(const ATypeStr: string): TDNSRecordType; virtual;
+    // False for a type that TDNSRecordType lacks (HTTPS, TLSA...), which ParseRecordType takes for an A record
+    class function IsKnownRecordType(const ATypeStr: string): Boolean; static;
+    class function HasKnownRecordType(AJson: TJSONObject; const AField: string = 'type'): Boolean; static;
+    // For what becomes part of a URL path: raises when it is empty or would lead to another path
+    class procedure CheckPathPart(const AValue, AWhat: string); static;
 
     // REST helper methods
     function ExecuteRequest(const AMethod: TRESTRequestMethod;
@@ -164,6 +169,56 @@ type
     property RateLimitReset: TDateTime read FRateLimitReset;
   end;
 
+  // All the values that a name has for one type. Some providers know only these, and have no
+  // ids for single values.
+  TDNSRecordSet = record
+    Name: string;              // whole, without a dot at the end
+    TypeName: string;          // as the provider calls it; it may be one that TDNSRecordType lacks
+    TTL: Integer;
+    Values: TArray<string>;    // as in a zone file: '10 mail.example.com.' or '"some text"'
+    Locked: Boolean;           // an alias or a routing policy: to be shown, but not changed here
+    Extra: string;             // for the provider's own use
+    Version: string;           // for the provider's own use
+    function IsSame(const AOther: TDNSRecordSet): Boolean;
+  end;
+
+  // For those providers. A record's id is TYPE/name/hash of its value, so it always means that
+  // one value; the id changes with the value, and UpdateRecord puts the new one in the record.
+  // The other values of the name are kept whatever is done to one of them.
+  TRecordSetDNSProvider = class abstract(TBaseDNSProvider)
+  protected
+    // AName and AType may be empty, for all
+    function LoadSets(const AZone: TDNSZone; const AName, AType: string): TArray<TDNSRecordSet>; virtual; abstract;
+    // ARemove are sets as LoadSets gave them. One that is in both lists is replaced.
+    procedure ApplyChange(const AZone: TDNSZone; const ARemove, AAdd: TArray<TDNSRecordSet>); virtual; abstract;
+    // What a record of this provider has for a name
+    function ShownName(const AFullName, AZone: string): string; virtual;
+
+    class function FullName(const AName, AZone: string): string; static;
+    class function MakeId(const ASet: TDNSRecordSet; const AValue: string): string; static;
+    class function ValueHash(const AType, AValue: string): string; static;
+    class function ToZoneValue(ARecord: TDNSRecord): string; static;
+    class procedure FromZoneValue(const AValue: string; ARecord: TDNSRecord); static;
+    class function QuoteText(const AText: string): string; static;
+    class function UnquoteText(const AText: string): string; static;
+
+    function FindSet(const AZone: TDNSZone; const AName, AType: string; out ASet: TDNSRecordSet): Boolean;
+    procedure FindValue(const AZone: TDNSZone; const AId: string; out ASet: TDNSRecordSet; out AIndex: Integer);
+    function ToRecord(const ASet: TDNSRecordSet; AIndex: Integer; const AZone: string): TDNSRecord;
+    function ListSets(const ADomain, AType: string): TObjectList<TDNSRecord>;
+
+    function ParseRecord(AJson: TJSONObject): TDNSRecord; override;
+    function RecordToJSON(ARecord: TDNSRecord): TJSONObject; override;
+  public
+    function ListRecords(const ADomain: string; ARecordType: TDNSRecordType = drtA): TObjectList<TDNSRecord>; override;
+    function GetRecord(const ADomain, ARecordId: string): TDNSRecord; override;
+    // Adds a value to those that the name has
+    function CreateRecord(const ADomain: string; ARecord: TDNSRecord): TDNSRecord; override;
+    // Changes the value with the record's id. The TTL is that of the whole set.
+    function UpdateRecord(const ADomain: string; ARecord: TDNSRecord): Boolean; override;
+    function DeleteRecord(const ADomain, ARecordId: string): Boolean; override;
+  end;
+
   // Helper class for DNS record validation
   TDNSValidator = class
   public
@@ -178,7 +233,10 @@ implementation
 
 uses
   System.RegularExpressions,
+  System.Character,
   System.DateUtils,
+  System.Hash,
+  System.StrUtils,
   System.TypInfo;
 
 { TDNSRecord }
@@ -427,6 +485,31 @@ begin
   else Result := drtA; // Default
 end;
 
+class function TBaseDNSProvider.IsKnownRecordType(const ATypeStr: string): Boolean;
+begin
+  Result := MatchText(ATypeStr, ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SOA', 'SRV', 'PTR', 'CAA']);
+end;
+
+class function TBaseDNSProvider.HasKnownRecordType(AJson: TJSONObject; const AField: string): Boolean;
+var
+  LType: string;
+begin
+  Result := AJson.TryGetValue<string>(AField, LType) and IsKnownRecordType(LType);
+end;
+
+class procedure TBaseDNSProvider.CheckPathPart(const AValue, AWhat: string);
+var
+  C: Char;
+begin
+  if Trim(AValue) = '' then
+    raise EDNSException.CreateFmt('The %s is missing', [AWhat]);
+  for C in AValue do
+    if (C <= ' ') or CharInSet(C, ['/', '\', '?', '#', '&', '%', '"', '<', '>']) then
+      raise EDNSException.CreateFmt('The %s "%s" has a character that is not allowed', [AWhat, AValue]);
+  if (AValue = '.') or (AValue = '..') then
+    raise EDNSException.CreateFmt('The %s "%s" is not allowed', [AWhat, AValue]);
+end;
+
 function TBaseDNSProvider.CreateRecordsBulk(const ADomain: string; ARecords: TObjectList<TDNSRecord>): Boolean;
 var
   LRecord: TDNSRecord;
@@ -436,7 +519,7 @@ begin
   for LRecord in ARecords do
   begin
     try
-      CreateRecord(ADomain, LRecord);
+      CreateRecord(ADomain, LRecord).Free;
     except
       Result := False;
       raise;
@@ -485,6 +568,522 @@ end;
 function TBaseDNSProvider.GetMinTTL: Integer;
 begin
   Result := 60; // 1 minute default
+end;
+
+{ TDNSRecordSet }
+
+function TDNSRecordSet.IsSame(const AOther: TDNSRecordSet): Boolean;
+begin
+  Result := SameText(Name, AOther.Name) and SameText(TypeName, AOther.TypeName);
+end;
+
+{ TRecordSetDNSProvider }
+
+class function TRecordSetDNSProvider.FullName(const AName, AZone: string): string;
+var
+  LName, LZone: string;
+  C: Char;
+begin
+  LZone := AZone.Trim.TrimRight(['.']).ToLower;
+  LName := AName.Trim.TrimRight(['.']).ToLower;
+  for C in LName do
+    if (C <= ' ') or CharInSet(C, ['?', '#', '&', '%', '"', '<', '>']) then
+      raise EDNSException.CreateFmt('The record name "%s" has a character that is not allowed', [AName]);
+
+  if (LName = '') or (LName = '@') or (LName = LZone) then
+    Result := LZone
+  else if LName.EndsWith('.' + LZone) then
+    Result := LName
+  else
+    Result := LName + '.' + LZone;
+end;
+
+function TRecordSetDNSProvider.ShownName(const AFullName, AZone: string): string;
+begin
+  Result := AFullName;
+end;
+
+class function TRecordSetDNSProvider.MakeId(const ASet: TDNSRecordSet; const AValue: string): string;
+begin
+  Result := ASet.TypeName + '/' + ASet.Name + '/' + ValueHash(ASet.TypeName, AValue);
+end;
+
+// An IPv6 address without '::' and without zeros that lead a group
+function WholeIPv6(const AText: string): string;
+var
+  LSides, LLeft, LRight: TArray<string>;
+  LGroup: string;
+  I: Integer;
+begin
+  LSides := AText.Split(['::']);
+  LLeft := LSides[0].Split([':']);
+  LRight := nil;
+  if Length(LSides) = 2 then
+  begin
+    LRight := LSides[1].Split([':']);
+    for I := Length(LLeft) + Length(LRight) to 7 do
+      LLeft := LLeft + ['0'];
+  end;
+  Result := '';
+  for LGroup in LLeft + LRight do
+    Result := Result + ':' + IfThen(LGroup.TrimLeft(['0']) = '', '0', LGroup.TrimLeft(['0']));
+end;
+
+// The same for a value however it is written: a provider may give it back in another way
+class function TRecordSetDNSProvider.ValueHash(const AType, AValue: string): string;
+var
+  LText, LPart: string;
+begin
+  if SameText(AType, 'TXT') then
+    LText := UnquoteText(AValue)
+  else if SameText(AType, 'CAA') then
+    LText := AValue.Replace('"', '')
+  else if SameText(AType, 'AAAA') then
+    LText := WholeIPv6(AValue.ToLower)
+  else
+  begin
+    LText := '';
+    for LPart in AValue.ToLower.Split([' '], TStringSplitOptions.ExcludeEmpty) do
+      LText := LText + ' ' + LPart.TrimRight(['.']);
+  end;
+  Result := THashSHA2.GetHashString(LText).Substring(0, 16);
+end;
+
+class function TRecordSetDNSProvider.QuoteText(const AText: string): string;
+var
+  LPiece, LOne: string;
+  I, LSize, LOneSize: Integer;
+begin
+  Result := '';
+  LPiece := '';
+  LSize := 0;
+  I := 1;
+  while I <= Length(AText) do
+  begin
+    LOne := AText[I];
+    if AText[I].IsHighSurrogate and (I < Length(AText)) then
+      LOne := LOne + AText[I + 1];
+    Inc(I, Length(LOne));
+
+    // A string in a TXT record has 255 bytes at most
+    LOneSize := TEncoding.UTF8.GetByteCount(LOne);
+    if LSize + LOneSize > 255 then
+    begin
+      Result := Result + '"' + LPiece + '" ';
+      LPiece := '';
+      LSize := 0;
+    end;
+    if (LOne = '"') or (LOne = '\') then
+      LPiece := LPiece + '\';
+    LPiece := LPiece + LOne;
+    Inc(LSize, LOneSize);
+  end;
+  Result := Result + '"' + LPiece + '"';
+end;
+
+// The strings of a TXT record joined. A '\' with digits is left: what they are differs by provider.
+class function TRecordSetDNSProvider.UnquoteText(const AText: string): string;
+var
+  I: Integer;
+  LInside: Boolean;
+begin
+  if not AText.StartsWith('"') then
+    Exit(AText);
+  Result := '';
+  LInside := False;
+  I := 1;
+  while I <= Length(AText) do
+  begin
+    if AText[I] = '"' then
+      LInside := not LInside
+    else if LInside then
+    begin
+      if (AText[I] = '\') and (I < Length(AText)) and not CharInSet(AText[I + 1], ['0' .. '9']) then
+        Inc(I);
+      Result := Result + AText[I];
+    end;
+    Inc(I);
+  end;
+end;
+
+class function TRecordSetDNSProvider.ToZoneValue(ARecord: TDNSRecord): string;
+
+  function Host: string;
+  begin
+    Result := ARecord.Value.Trim.TrimRight(['.']) + '.';
+  end;
+
+begin
+  case ARecord.RecordType of
+    drtMX:
+      Result := Format('%d %s', [ARecord.Priority, Host]);
+    drtSRV:
+      Result := Format('%d %d %d %s', [ARecord.Priority, ARecord.Weight, ARecord.Port, Host]);
+    drtCAA:
+      Result := Format('%d %s %s', [ARecord.Flags, ARecord.Tag, QuoteText(ARecord.Value.Trim(['"']))]);
+    drtCNAME, drtNS, drtPTR:
+      Result := Host;
+    drtTXT:
+      if (Length(ARecord.Value) >= 2) and ARecord.Value.StartsWith('"') and ARecord.Value.EndsWith('"') then
+        Result := ARecord.Value              // in quotes already
+      else
+        Result := QuoteText(ARecord.Value);
+  else
+    Result := ARecord.Value.Trim;
+  end;
+end;
+
+class procedure TRecordSetDNSProvider.FromZoneValue(const AValue: string; ARecord: TDNSRecord);
+var
+  LParts: TArray<string>;
+  I: Integer;
+
+  function Host(const AText: string): string;
+  begin
+    Result := AText.TrimRight(['.']);
+    if Result = '' then
+      Result := AText;             // '.' says that there is none
+  end;
+
+begin
+  ARecord.Value := AValue;
+  LParts := AValue.Split([' '], TStringSplitOptions.ExcludeEmpty);
+  case ARecord.RecordType of
+    drtMX:
+      if Length(LParts) = 2 then
+      begin
+        ARecord.Priority := StrToIntDef(LParts[0], 0);
+        ARecord.Value := Host(LParts[1]);
+      end;
+    drtSRV:
+      if Length(LParts) = 4 then
+      begin
+        ARecord.Priority := StrToIntDef(LParts[0], 0);
+        ARecord.Weight := StrToIntDef(LParts[1], 0);
+        ARecord.Port := StrToIntDef(LParts[2], 0);
+        ARecord.Value := Host(LParts[3]);
+      end;
+    drtCAA:
+      if Length(LParts) >= 3 then
+      begin
+        ARecord.Flags := StrToIntDef(LParts[0], 0);
+        ARecord.Tag := LParts[1];
+        ARecord.Value := UnquoteText(AValue.Substring(AValue.IndexOf(' ', AValue.IndexOf(' ') + 1) + 1));
+      end;
+    drtCNAME, drtNS, drtPTR:
+      ARecord.Value := Host(AValue);
+    drtTXT:
+      begin
+        // With '\' and digits it stays as it is, so that it can go back unchanged
+        for I := 1 to Length(AValue) - 1 do
+          if (AValue[I] = '\') and CharInSet(AValue[I + 1], ['0' .. '9']) then
+            Exit;
+        ARecord.Value := UnquoteText(AValue);
+      end;
+  end;
+end;
+
+// ASet has the name and type even when there is no such set
+function TRecordSetDNSProvider.FindSet(const AZone: TDNSZone; const AName, AType: string; out ASet: TDNSRecordSet): Boolean;
+var
+  LSet: TDNSRecordSet;
+begin
+  Result := False;
+  ASet := Default(TDNSRecordSet);
+  ASet.Name := AName;
+  ASet.TypeName := AType;
+  for LSet in LoadSets(AZone, AName, AType) do
+    if LSet.IsSame(ASet) then
+    begin
+      if LSet.Locked or Result then
+        raise EDNSException.CreateFmt('The %s record of %s is an alias or has a routing policy, and cannot be changed here',
+          [AType, AName]);
+      ASet := LSet;
+      Result := True;
+    end;
+end;
+
+procedure TRecordSetDNSProvider.FindValue(const AZone: TDNSZone; const AId: string; out ASet: TDNSRecordSet; out AIndex: Integer);
+var
+  LFirst, LLast, I, LFound: Integer;
+  LType, LName, LHash: string;
+  LSet: TDNSRecordSet;
+begin
+  if AId.Trim = '' then
+    raise EDNSException.Create('The record id is missing');
+
+  // TYPE/name/hash; or, as in older versions, TYPE/name or only the name
+  LType := '';
+  LName := AId;
+  LHash := '';
+  if AId.StartsWith('/') then          // Azure's own id, which ends in TYPE/name
+    LName := AId.Substring(AId.LastIndexOf('/', AId.LastIndexOf('/') - 1) + 1);
+  LFirst := LName.IndexOf('/');
+  if (LFirst > 0) and IsKnownRecordType(LName.Substring(0, LFirst)) then
+  begin
+    LType := LName.Substring(0, LFirst).ToUpper;
+    LName := LName.Substring(LFirst + 1);
+    LLast := LName.LastIndexOf('/');
+    if (LLast >= 0) and (Length(LName) - LLast - 1 = 16) then
+    begin
+      LHash := LName.Substring(LLast + 1);
+      LName := LName.Substring(0, LLast);
+    end;
+  end;
+  LName := FullName(LName, AZone.Domain);
+
+  if LType = '' then
+  begin
+    LFound := 0;
+    for LSet in LoadSets(AZone, LName, '') do
+      if SameText(LSet.Name, LName) then
+      begin
+        LType := LSet.TypeName;
+        Inc(LFound);
+      end;
+    if LFound > 1 then
+      raise EDNSException.CreateFmt('%s has records of several types. Use the id that ListRecords gives', [LName]);
+  end;
+
+  if (LType = '') or not FindSet(AZone, LName, LType, ASet) then
+    raise EDNSRecordNotFound.Create('Record not found: ' + AId);
+
+  AIndex := -1;
+  if LHash = '' then
+  begin
+    if Length(ASet.Values) <> 1 then
+      raise EDNSException.CreateFmt('%s has several %s records. Use the id that ListRecords gives', [LName, LType]);
+    AIndex := 0;
+  end
+  else
+    for I := 0 to High(ASet.Values) do
+      if SameText(ValueHash(LType, ASet.Values[I]), LHash) then
+        AIndex := I;
+  if AIndex < 0 then
+    raise EDNSRecordNotFound.Create('Record not found, or changed since it was listed: ' + AId);
+end;
+
+// AIndex: -1 for a set without values, as an alias is
+function TRecordSetDNSProvider.ToRecord(const ASet: TDNSRecordSet; AIndex: Integer; const AZone: string): TDNSRecord;
+var
+  LValue: string;
+begin
+  LValue := '';
+  if AIndex >= 0 then
+    LValue := ASet.Values[AIndex];
+  Result := TDNSRecord.Create;
+  try
+    Result.Id := MakeId(ASet, LValue);
+    Result.Name := ShownName(ASet.Name, AZone);
+    Result.RecordType := ParseRecordType(ASet.TypeName);
+    Result.TTL := ASet.TTL;
+    FromZoneValue(LValue, Result);
+  except
+    FreeAndNil(Result);
+    raise;
+  end;
+end;
+
+function TRecordSetDNSProvider.ListSets(const ADomain, AType: string): TObjectList<TDNSRecord>;
+var
+  LZone: TDNSZone;
+  LSet: TDNSRecordSet;
+  I: Integer;
+begin
+  Result := TObjectList<TDNSRecord>.Create(True);
+  try
+    LZone := GetZone(ADomain);
+    try
+      for LSet in LoadSets(LZone, '', AType) do
+        if IsKnownRecordType(LSet.TypeName) and ((AType = '') or SameText(LSet.TypeName, AType)) then
+        begin
+          if LSet.Values = nil then
+            Result.Add(ToRecord(LSet, -1, LZone.Domain));
+          for I := 0 to High(LSet.Values) do
+            Result.Add(ToRecord(LSet, I, LZone.Domain));
+        end;
+    finally
+      FreeAndNil(LZone);
+    end;
+  except
+    FreeAndNil(Result);
+    raise;
+  end;
+end;
+
+function TRecordSetDNSProvider.ListRecords(const ADomain: string; ARecordType: TDNSRecordType): TObjectList<TDNSRecord>;
+begin
+  if ARecordType = drtA then
+    Result := ListSets(ADomain, '')              // drtA stands for all
+  else
+    Result := ListSets(ADomain, GetRecordTypeString(ARecordType));
+end;
+
+function TRecordSetDNSProvider.GetRecord(const ADomain, ARecordId: string): TDNSRecord;
+var
+  LZone: TDNSZone;
+  LSet: TDNSRecordSet;
+  LIndex: Integer;
+begin
+  LZone := GetZone(ADomain);
+  try
+    FindValue(LZone, ARecordId, LSet, LIndex);
+    Result := ToRecord(LSet, LIndex, LZone.Domain);
+  finally
+    FreeAndNil(LZone);
+  end;
+end;
+
+// Puts AValue in ASet, unless it is there
+procedure AddValue(var ASet: TDNSRecordSet; const AValue: string);
+var
+  LValue: string;
+begin
+  for LValue in ASet.Values do
+    if TRecordSetDNSProvider.ValueHash(ASet.TypeName, LValue) = TRecordSetDNSProvider.ValueHash(ASet.TypeName, AValue) then
+      Exit;
+  if (ASet.Values <> nil) and MatchText(ASet.TypeName, ['CNAME', 'SOA']) then
+    raise EDNSException.CreateFmt('%s has a %s record already, and can have only one', [ASet.Name, ASet.TypeName]);
+  ASet.Values := ASet.Values + [AValue];
+end;
+
+// A copy: a dynamic array is shared when the record is assigned
+function WithoutValue(const ASet: TDNSRecordSet; AIndex: Integer): TDNSRecordSet;
+begin
+  Result := ASet;
+  Result.Values := Copy(ASet.Values, 0, AIndex) + Copy(ASet.Values, AIndex + 1, MaxInt);
+end;
+
+function TRecordSetDNSProvider.CreateRecord(const ADomain: string; ARecord: TDNSRecord): TDNSRecord;
+var
+  LZone: TDNSZone;
+  LOld, LNew: TDNSRecordSet;
+  LValue: string;
+begin
+  if not ValidateRecord(ARecord) then
+    raise EDNSException.Create('Invalid record');
+
+  LZone := GetZone(ADomain);
+  try
+    LValue := ToZoneValue(ARecord);
+    if FindSet(LZone, FullName(ARecord.Name, LZone.Domain), GetRecordTypeString(ARecord.RecordType), LOld) then
+    begin
+      LNew := LOld;
+      AddValue(LNew, LValue);
+      if Length(LNew.Values) > Length(LOld.Values) then
+        ApplyChange(LZone, [LOld], [LNew]);
+    end
+    else
+    begin
+      LNew := LOld;
+      LNew.TTL := ARecord.TTL;
+      LNew.Values := [LValue];
+      ApplyChange(LZone, [], [LNew]);
+    end;
+
+    Result := ARecord.Clone;
+    Result.Id := MakeId(LNew, LValue);
+    Result.TTL := LNew.TTL;
+  finally
+    FreeAndNil(LZone);
+  end;
+end;
+
+function TRecordSetDNSProvider.UpdateRecord(const ADomain: string; ARecord: TDNSRecord): Boolean;
+var
+  LZone: TDNSZone;
+  LOld, LRest, LTarget, LNew: TDNSRecordSet;
+  LIndex: Integer;
+  LName, LType, LValue: string;
+  LRemove, LAdd: TArray<TDNSRecordSet>;
+begin
+  if not ValidateRecord(ARecord) then
+    raise EDNSException.Create('Invalid record');
+
+  LZone := GetZone(ADomain);
+  try
+    LName := FullName(ARecord.Name, LZone.Domain);
+    LType := GetRecordTypeString(ARecord.RecordType);
+    LValue := ToZoneValue(ARecord);
+
+    if ARecord.Id <> '' then
+      FindValue(LZone, ARecord.Id, LOld, LIndex)
+    else if not FindSet(LZone, LName, LType, LOld) then
+    begin
+      LNew := LOld;
+      LNew.TTL := ARecord.TTL;
+      LNew.Values := [LValue];
+      ApplyChange(LZone, [], [LNew]);
+      ARecord.Id := MakeId(LNew, LValue);
+      Exit(True);
+    end
+    else if Length(LOld.Values) <> 1 then
+      raise EDNSException.CreateFmt('%s has several %s records. Say which one with its id', [LName, LType])
+    else
+      LIndex := 0;
+
+    LRest := WithoutValue(LOld, LIndex);
+    if SameText(LOld.Name, LName) and SameText(LOld.TypeName, LType) then
+    begin
+      if (LOld.Values[LIndex] = LValue) and (LOld.TTL = ARecord.TTL) then
+        Exit(True);                // nothing to change
+      LNew := LRest;
+      AddValue(LNew, LValue);
+      LNew.TTL := ARecord.TTL;
+      LRemove := [LOld];
+      LAdd := [LNew];
+    end
+    else
+    begin
+      // Another name or type: out of one set and into another
+      LRemove := [LOld];
+      LAdd := nil;
+      if FindSet(LZone, LName, LType, LTarget) then
+        LRemove := LRemove + [LTarget];
+      LNew := LTarget;
+      if LNew.Values = nil then
+        LNew.TTL := ARecord.TTL;
+      AddValue(LNew, LValue);
+      LAdd := [LNew];
+      if LRest.Values <> nil then
+        LAdd := LAdd + [LRest];
+    end;
+    ApplyChange(LZone, LRemove, LAdd);
+    ARecord.Id := MakeId(LNew, LValue);
+    Result := True;
+  finally
+    FreeAndNil(LZone);
+  end;
+end;
+
+function TRecordSetDNSProvider.DeleteRecord(const ADomain, ARecordId: string): Boolean;
+var
+  LZone: TDNSZone;
+  LOld, LRest: TDNSRecordSet;
+  LIndex: Integer;
+begin
+  LZone := GetZone(ADomain);
+  try
+    FindValue(LZone, ARecordId, LOld, LIndex);
+    LRest := WithoutValue(LOld, LIndex);
+    if LRest.Values = nil then
+      ApplyChange(LZone, [LOld], [])
+    else
+      ApplyChange(LZone, [LOld], [LRest]);
+    Result := True;
+  finally
+    FreeAndNil(LZone);
+  end;
+end;
+
+function TRecordSetDNSProvider.ParseRecord(AJson: TJSONObject): TDNSRecord;
+begin
+  raise EDNSException.Create('This provider has record sets, not single records');
+end;
+
+function TRecordSetDNSProvider.RecordToJSON(ARecord: TDNSRecord): TJSONObject;
+begin
+  raise EDNSException.Create('This provider has record sets, not single records');
 end;
 
 { TDNSValidator }

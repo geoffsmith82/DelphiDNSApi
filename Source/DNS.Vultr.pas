@@ -297,6 +297,7 @@ var
   LResponse: TJSONValue;
   LDomainObj: TJSONObject;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := nil;
   LResponse := ExecuteRequest(rmGET, '/domains/' + ADomain);
   try
@@ -347,6 +348,7 @@ function TVultrDNSProvider.DeleteZone(const ADomain: string): Boolean;
 var
   LResponse: TJSONValue;
 begin
+  CheckPathPart(ADomain, 'domain');
   LResponse := ExecuteRequest(rmDELETE, '/domains/' + ADomain);
   try
     Result := True; // Vultr returns 204 No Content on success
@@ -366,6 +368,7 @@ var
   LMeta: TJSONObject;
   LResource: string;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := TObjectList<TDNSRecord>.Create(True);
   try
     LPage := 1;
@@ -402,7 +405,7 @@ begin
                 LDNSRecord := ParseRecord(TJSONObject(LRecord));
 
                 // Filter by type if needed
-                if (LDNSRecord.RecordType = ARecordType) then
+                if (LDNSRecord.RecordType = ARecordType) and HasKnownRecordType(TJSONObject(LRecord)) then
                   Result.Add(LDNSRecord)
                 else
                   FreeAndNil(LDNSRecord);
@@ -435,6 +438,8 @@ var
   LRecordObj: TJSONObject;
   LResource: string;
 begin
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecordId, 'record id');
   Result := nil;
 
   LResource := Format('/domains/%s/records/%s', [ADomain, ARecordId]);
@@ -460,6 +465,7 @@ var
   LRecordObj: TJSONObject;
   LResource: string;
 begin
+  CheckPathPart(ADomain, 'domain');
   Result := nil;
 
   // Validate record before sending
@@ -492,6 +498,8 @@ var
   LResponse: TJSONValue;
   LResource: string;
 begin
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecord.Id, 'record id');
   Result := False;
 
   if ARecord.Id = '' then
@@ -521,6 +529,8 @@ var
   LResponse: TJSONValue;
   LResource: string;
 begin
+  CheckPathPart(ADomain, 'domain');
+  CheckPathPart(ARecordId, 'record id');
   LResource := Format('/domains/%s/records/%s', [ADomain, ARecordId]);
   LResponse := ExecuteRequest(rmDELETE, LResource);
   try

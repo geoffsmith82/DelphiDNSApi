@@ -11,17 +11,15 @@ uses
   DNS.Base;
 
 type
-  TGoogleDNSProvider = class(TBaseDNSProvider)
+  TGoogleDNSProvider = class(TRecordSetDNSProvider)
   private
     FProjectId: string;
   protected
     procedure SetAuthHeaders; override;
-    function ParseRecord(AJson: TJSONObject): TDNSRecord; override;
-    function RecordToJSON(ARecord: TDNSRecord): TJSONObject; override;
     function ParseZone(AJson: TJSONObject): TDNSZone; override;
 
-    function GetGoogleRecordType(AType: TDNSRecordType): string;
-    function ParseGoogleRecordType(const AType: string): TDNSRecordType;
+    function LoadSets(const AZone: TDNSZone; const AName, AType: string): TArray<TDNSRecordSet>; override;
+    procedure ApplyChange(const AZone: TDNSZone; const ARemove, AAdd: TArray<TDNSRecordSet>); override;
   public
     constructor Create(const AProjectId, AAccessToken: string); reintroduce;
 
@@ -30,13 +28,6 @@ type
     function GetZone(const ADomain: string): TDNSZone; override;
     function CreateZone(const ADomain: string): TDNSZone; override;
     function DeleteZone(const ADomain: string): Boolean; override;
-
-    // DNS Record operations (via ResourceRecordSets)
-    function ListRecords(const ADomain: string; ARecordType: TDNSRecordType = drtA): TObjectList<TDNSRecord>; override;
-    function GetRecord(const ADomain, ARecordId: string): TDNSRecord; override;
-    function CreateRecord(const ADomain: string; ARecord: TDNSRecord): TDNSRecord; override;
-    function UpdateRecord(const ADomain: string; ARecord: TDNSRecord): Boolean; override;
-    function DeleteRecord(const ADomain, ARecordId: string): Boolean; override;
 
     property ProjectId: string read FProjectId;
   end;
@@ -57,41 +48,8 @@ end;
 
 procedure TGoogleDNSProvider.SetAuthHeaders;
 begin
-  FRestRequest.Params.Clear;
+  FRestRequest.Params.Delete('Authorization');        // and nothing else: the body is among the parameters
   FRestRequest.AddParameter('Authorization', 'Bearer ' + FApiKey, TRESTRequestParameterKind.pkHTTPHEADER, [poDoNotEncode]);
-end;
-
-function TGoogleDNSProvider.GetGoogleRecordType(AType: TDNSRecordType): string;
-begin
-  case AType of
-    drtA:     Result := 'A';
-    drtAAAA:  Result := 'AAAA';
-    drtCNAME: Result := 'CNAME';
-    drtMX:    Result := 'MX';
-    drtTXT:   Result := 'TXT';
-    drtNS:    Result := 'NS';
-    drtSOA:   Result := 'SOA';
-    drtSRV:   Result := 'SRV';
-    drtPTR:   Result := 'PTR';
-    drtCAA:   Result := 'CAA';
-  else
-    Result := 'A';
-  end;
-end;
-
-function TGoogleDNSProvider.ParseGoogleRecordType(const AType: string): TDNSRecordType;
-begin
-  if SameText(AType, 'A') then Result := drtA
-  else if SameText(AType, 'AAAA') then Result := drtAAAA
-  else if SameText(AType, 'CNAME') then Result := drtCNAME
-  else if SameText(AType, 'MX') then Result := drtMX
-  else if SameText(AType, 'TXT') then Result := drtTXT
-  else if SameText(AType, 'NS') then Result := drtNS
-  else if SameText(AType, 'SOA') then Result := drtSOA
-  else if SameText(AType, 'SRV') then Result := drtSRV
-  else if SameText(AType, 'PTR') then Result := drtPTR
-  else if SameText(AType, 'CAA') then Result := drtCAA
-  else Result := drtA;
 end;
 
 function TGoogleDNSProvider.ParseZone(AJson: TJSONObject): TDNSZone;
@@ -145,8 +103,8 @@ begin
     try
       if Assigned(LResponse) and (LResponse is TJSONObject) then
       begin
-        LZones := TJSONObject(LResponse).GetValue<TJSONArray>('managedZones');
-        if Assigned(LZones) then
+        // It is left out when there are none
+        if TJSONObject(LResponse).TryGetValue<TJSONArray>('managedZones', LZones) then
         begin
           for var i := 0 to LZones.Count - 1 do
           begin
@@ -170,7 +128,6 @@ var
   LZones: TObjectList<TDNSZone>;
   LZone: TDNSZone;
 begin
-  Result := nil;
   LZones := ListZones;
   try
     for var i := 0 to LZones.Count - 1 do
@@ -178,7 +135,7 @@ begin
       LZone := LZones[i];
       if SameText(LZone.Domain, ADomain) or SameText(LZone.Domain, ADomain + '.') then
       begin
-        Result := LZone;
+        Result := LZone.Clone;
         Exit;
       end;
     end;
@@ -209,7 +166,7 @@ begin
 
     LResponse := ExecuteRequest(rmPOST, '/projects/' + FProjectId + '/managedZones', LPayload) as TJSONObject;
     try
-      Result := ParseZone(LResponse.GetValue<TJSONObject>('managedZone') as TJSONObject);
+      Result := ParseZone(LResponse);
     finally
       FreeandNil(LResponse);
     end;
@@ -224,349 +181,101 @@ var
 begin
   LZone := GetZone(ADomain);
   try
-    ExecuteRequest(rmDELETE, '/projects/' + FProjectId + '/managedZones/' + LZone.Id);
+    ExecuteRequest(rmDELETE, '/projects/' + FProjectId + '/managedZones/' + LZone.Id).Free;
     Result := True;
   finally
     FreeandNil(LZone);
   end;
 end;
 
-function TGoogleDNSProvider.ParseRecord(AJson: TJSONObject): TDNSRecord;
+function TGoogleDNSProvider.LoadSets(const AZone: TDNSZone; const AName, AType: string): TArray<TDNSRecordSet>;
 var
-  LName, LTypeStr, LValue: string;
-  LTTL: Integer;
-  LRrdatas: TJSONArray;
-  LParts: TArray<string>;
-begin
-  Result := TDNSRecord.Create;
-  try
-    // --- Safe extraction using local variables ---
-    if AJson.TryGetValue<string>('name', LName) then
-    begin
-      Result.Name := LName;
-      if Result.Name.EndsWith('.') then
-        Result.Name := Result.Name.Remove(Length(Result.Name) - 1);
-    end;
-
-    if AJson.TryGetValue<string>('type', LTypeStr) then
-      Result.RecordType := ParseGoogleRecordType(LTypeStr);
-
-    if AJson.TryGetValue<Integer>('ttl', LTTL) then
-      Result.TTL := LTTL;
-
-    if AJson.TryGetValue<TJSONArray>('rrdatas', LRrdatas) and (LRrdatas.Count > 0) then
-    begin
-      LValue := LRrdatas.Items[0].Value;
-
-      case Result.RecordType of
-        drtTXT:
-          begin
-            if (LValue.StartsWith('"') and LValue.EndsWith('"')) or
-               (LValue.StartsWith('"') and (LRrdatas.Count > 1)) then // multi-string TXT
-              LValue := LValue.DeQuotedString;
-            Result.Value := LValue;
-          end;
-
-        drtMX:
-          begin
-            LParts := LValue.Split([' ']);
-            if Length(LParts) >= 2 then
-            begin
-              Result.Priority := StrToIntDef(Trim(LParts[0]), 10);
-              Result.Value := Trim(LParts[1]);
-              if Result.Value.EndsWith('.') then
-                Result.Value := Result.Value.Remove(Length(Result.Value) - 1);
-            end;
-          end;
-
-        drtSRV:
-          begin
-            LParts := LValue.Split([' ']);
-            if Length(LParts) >= 4 then
-            begin
-              Result.Priority := StrToIntDef(Trim(LParts[0]), 0);
-              Result.Weight   := StrToIntDef(Trim(LParts[1]), 0);
-              Result.Port     := StrToIntDef(Trim(LParts[2]), 0);
-              Result.Value    := Trim(LParts[3]);
-              if Result.Value.EndsWith('.') then
-                Result.Value := Result.Value.Remove(Length(Result.Value) - 1);
-            end;
-          end;
-
-        drtCAA:
-          begin
-            LParts := LValue.Split([' ']);
-            if Length(LParts) >= 3 then
-            begin
-              Result.Flags := StrToIntDef(Trim(LParts[0]), 0);
-              Result.Tag := Trim(LParts[1]).DeQuotedString;
-              Result.Value := LValue.Substring(
-                LParts[0].Length + LParts[1].Length + 2).Trim(['"']);
-            end;
-          end
-
-        else
-          begin
-            Result.Value := LValue;
-            if Result.Value.EndsWith('.') and (Result.RecordType in [drtCNAME, drtNS, drtPTR]) then
-              Result.Value := Result.Value.Remove(Length(Result.Value) - 1);
-          end;
-      end;
-    end;
-
-  except
-    FreeandNil(Result);
-    raise;
-  end;
-end;
-
-function TGoogleDNSProvider.RecordToJSON(ARecord: TDNSRecord): TJSONObject;
-var
-  LData: TJSONArray;
-  LValue: string;
-begin
-  Result := TJSONObject.Create;
-  LData := TJSONArray.Create;
-
-  case ARecord.RecordType of
-    drtMX:
-      LValue := Format('%d %s.', [ARecord.Priority, ARecord.Value]);
-    drtTXT:
-      LValue := '"' + ARecord.Value + '"';
-    drtSRV:
-      LValue := Format('%d %d %d %s.', [ARecord.Priority, ARecord.Weight, ARecord.Port, ARecord.Value]);
-    drtCAA:
-      LValue := Format('%d %s "%s"', [ARecord.Flags, ARecord.Tag, ARecord.Value]);
-  else
-    LValue := ARecord.Value;
-    if (ARecord.RecordType in [drtCNAME, drtNS, drtPTR]) and not LValue.EndsWith('.') then
-      LValue := LValue + '.';
-  end;
-
-  LData.Add(LValue);
-
-  Result.AddPair('name', ARecord.Name + '.');
-  Result.AddPair('type', GetGoogleRecordType(ARecord.RecordType));
-  Result.AddPair('ttl', TJSONNumber.Create(ARecord.TTL));
-  Result.AddPair('rrdatas', LData);
-end;
-
-function TGoogleDNSProvider.ListRecords(const ADomain: string; ARecordType: TDNSRecordType): TObjectList<TDNSRecord>;
-var
-  LZone: TDNSZone;
-  LResponse: TJSONObject;
-  LRecordSets: TJSONArray;
-  LItem: TJSONObject;
-  LRecord: TDNSRecord;
-  LTypeFilter: string;
-begin
-  Result := TObjectList<TDNSRecord>.Create(True);
-  LZone := GetZone(ADomain);
-  try
-    if ARecordType <> drtA then
-      LTypeFilter := GetGoogleRecordType(ARecordType)
-    else
-      LTypeFilter := '';
-
-    LResponse := ExecuteRequest(rmGET,
-      Format('/projects/%s/managedZones/%s/rrsets?type=%s', [FProjectId, LZone.Id, LTypeFilter])) as TJSONObject;
-
-    try
-      LRecordSets := LResponse.GetValue<TJSONArray>('rrsets');
-      if Assigned(LRecordSets) then
-      begin
-//        for LItem in LRecordSets do
-        for var i := 0 to LRecordSets.Count - 1 do
-        begin
-          LItem := LRecordSets[i] as TJSONObject;
-          if LItem is TJSONObject then
-          begin
-            LRecord := ParseRecord(LItem);
-            if (ARecordType = drtA) or (LRecord.RecordType = ARecordType) then
-              Result.Add(LRecord)
-            else
-              FreeandNil(LRecord);
-          end;
-        end;
-      end;
-    finally
-      FreeandNil(LResponse);
-    end;
-  finally
-    FreeandNil(LZone);
-  end;
-end;
-
-function TGoogleDNSProvider.CreateRecord(const ADomain: string; ARecord: TDNSRecord): TDNSRecord;
-var
-  LZone: TDNSZone;
-  LChanges, LAdditions: TJSONObject;
-  LResponse: TJSONObject;
-begin
-  if not ValidateRecord(ARecord) then
-    raise EDNSException.Create('Invalid record data');
-
-  LZone := GetZone(ADomain);
-  try
-    LAdditions := RecordToJSON(ARecord);
-    LChanges := TJSONObject.Create;
-    LChanges.AddPair('additions', TJSONArray.Create(LAdditions));
-
-    LResponse := ExecuteRequest(rmPOST,
-      Format('/projects/%s/managedZones/%s/changes', [FProjectId, LZone.Id]), LChanges) as TJSONObject;
-
-    try
-      Result := ParseRecord(LAdditions); // Return what we sent (Google doesn't return full record)
-      Result.Id := ''; // Google doesn't use record IDs
-    finally
-      FreeandNil(LResponse);
-      FreeandNil(LChanges);
-    end;
-  finally
-    FreeandNil(LZone);
-  end;
-end;
-
-function TGoogleDNSProvider.UpdateRecord(const ADomain: string; ARecord: TDNSRecord): Boolean;
-var
-  LZone: TDNSZone;
-  LChanges: TJSONObject;
-  LAdditions, LDeletions: TJSONObject;
-  LDelRrdatas: TJSONArray;
   LResponse: TJSONValue;
-begin
-  Result := False;
-
-  if not ValidateRecord(ARecord) then
-    raise EDNSException.Create('Invalid record data');
-
-  LZone := GetZone(ADomain);
-  try
-    LChanges := TJSONObject.Create;
-    try
-      // --- Build the addition (new version) ---
-      LAdditions := RecordToJSON(ARecord);
-
-      // --- Build the deletion (old version - must match exactly except rrdatas = []) ---
-      LDeletions := TJSONObject.Create;
-      LDeletions.AddPair('name', ARecord.Name + '.');
-      LDeletions.AddPair('type', GetGoogleRecordType(ARecord.RecordType));
-      LDeletions.AddPair('ttl', TJSONNumber.Create(ARecord.TTL));
-      LDelRrdatas := TJSONArray.Create;           // Empty array
-      LDeletions.AddPair('rrdatas', LDelRrdatas);
-
-      // --- Combine into changes request ---
-      LChanges.AddPair('additions', TJSONArray.Create.Add(LAdditions));
-      LChanges.AddPair('deletions', TJSONArray.Create.Add(LDeletions));
-
-      LResponse := ExecuteRequest(rmPOST,
-        Format('/projects/%s/managedZones/%s/changes', [FProjectId, LZone.Id]),
-        LChanges);
-
-      try
-        Result := True;
-      finally
-        FreeandNil(LResponse);
-      end;
-    finally
-      FreeandNil(LChanges);
-    end;
-  finally
-    FreeandNil(LZone);
-  end;
-end;
-
-
-function TGoogleDNSProvider.DeleteRecord(const ADomain, ARecordId: string): Boolean;
-var
-  LRecords: TObjectList<TDNSRecord>;
-  LRecord: TDNSRecord;
-  LFound: Boolean;
-begin
-  Result := False;
-  LRecords := ListRecords(ADomain);
-  try
-    LFound := False;
-    for LRecord in LRecords do
-    begin
-      // Google has no record ID -> match by name + type (and optionally value)
-      if (LRecord.Name = ARecordId) or
-         (ARecordId = '') and (LRecord.Name = '@') then // allow deleting apex by empty ID
-      begin
-        LFound := True;
-
-        // Reuse UpdateRecord logic but with empty additions
-        var EmptyRec := TDNSRecord.Create;
-        try
-          EmptyRec.Name := LRecord.Name;
-          EmptyRec.RecordType := LRecord.RecordType;
-          EmptyRec.TTL := LRecord.TTL;
-
-          var LZone := GetZone(ADomain);
-          try
-            var LChanges := TJSONObject.Create;
-            try
-              var LDeletions := TJSONObject.Create;
-              LDeletions.AddPair('name', EmptyRec.Name + '.');
-              LDeletions.AddPair('type', GetGoogleRecordType(EmptyRec.RecordType));
-              LDeletions.AddPair('ttl', TJSONNumber.Create(EmptyRec.TTL));
-              LDeletions.AddPair('rrdatas', TJSONArray.Create); // empty!
-
-              LChanges.AddPair('deletions', TJSONArray.Create.Add(LDeletions));
-              // no "additions"
-
-              var LResp := ExecuteRequest(rmPOST,
-                Format('/projects/%s/managedZones/%s/changes', [FProjectId, LZone.Id]),
-                LChanges);
-              try
-                Result := True;
-              finally
-                FreeandNil(LResp);
-              end;
-            finally
-              FreeandNil(LChanges);
-            end;
-          finally
-            FreeandNil(LZone);
-          end;
-        finally
-          FreeandNil(EmptyRec);
-        end;
-
-        Break;
-      end;
-    end;
-
-    if not LFound then
-      raise EDNSRecordNotFound.Create('Record not found: ' + ARecordId);
-
-  finally
-    FreeandNil(LRecords)
-  end;
-end;
-
-
-function TGoogleDNSProvider.GetRecord(const ADomain, ARecordId: string): TDNSRecord;
-var
-  LRecords: TObjectList<TDNSRecord>;
+  LItems, LValues: TJSONArray;
+  LItem, LValue, LOther: TJSONValue;
+  LSet: TDNSRecordSet;
+  LPath, LQuery, LToken: string;
 begin
   Result := nil;
-  LRecords := ListRecords(ADomain);
-  try
-    var LRec : TDNSRecord;
-    for var i := 0 to LRecords.Count - 1 do
-    begin
-      LRec := LRecords[i];
-      if SameText(LRec.Name, ARecordId) or (ARecordId = '') then
-      begin
-        Result := LRec.Clone;
-        Exit;
-      end;
-    end;
-  finally
-    FreeAndNil(LRecords);
+  LPath := Format('/projects/%s/managedZones/%s/rrsets?maxResults=1000', [FProjectId, AZone.Id]);
+  if AName <> '' then
+  begin
+    LPath := LPath + '&name=' + AName + '.';
+    if AType <> '' then
+      LPath := LPath + '&type=' + AType;       // only together with a name
   end;
-  raise EDNSRecordNotFound.Create('Record not found');
+
+  LQuery := '';
+  repeat
+    LToken := '';
+    LResponse := ExecuteRequest(rmGET, LPath + LQuery);
+    try
+      if not (LResponse is TJSONObject) then
+        raise EDNSAPIException.Create('Google gave no answer to the list of records');
+
+      if LResponse.TryGetValue<TJSONArray>('rrsets', LItems) then
+        for LItem in LItems do
+        begin
+          LSet := Default(TDNSRecordSet);
+          LSet.Name := LItem.GetValue<string>('name').TrimRight(['.']);
+          LSet.TypeName := LItem.GetValue<string>('type');
+          LItem.TryGetValue<Integer>('ttl', LSet.TTL);
+          LSet.Locked := LItem.TryGetValue<TJSONValue>('routingPolicy', LOther);
+          if LItem.TryGetValue<TJSONArray>('rrdatas', LValues) then
+            for LValue in LValues do
+              LSet.Values := LSet.Values + [LValue.Value];
+          if (AType = '') or SameText(LSet.TypeName, AType) then
+            Result := Result + [LSet];
+        end;
+
+      LResponse.TryGetValue<string>('nextPageToken', LToken);
+    finally
+      FreeAndNil(LResponse);
+    end;
+    LQuery := '&pageToken=' + TNetEncoding.URL.Encode(LToken);
+  until LToken = '';
+end;
+
+// One change, which Google does as a whole or not at all. What is deleted must be exactly as it
+// is there, so the change fails when someone else changed it in between.
+procedure TGoogleDNSProvider.ApplyChange(const AZone: TDNSZone; const ARemove, AAdd: TArray<TDNSRecordSet>);
+var
+  LChange: TJSONObject;
+
+  procedure Add(const AField: string; const ASets: TArray<TDNSRecordSet>);
+  var
+    LList, LValues: TJSONArray;
+    LItem: TJSONObject;
+    LSet: TDNSRecordSet;
+    LValue: string;
+  begin
+    if ASets = nil then
+      Exit;
+    LList := TJSONArray.Create;
+    LChange.AddPair(AField, LList);
+    for LSet in ASets do
+    begin
+      LItem := TJSONObject.Create;
+      LList.AddElement(LItem);
+      LItem.AddPair('name', LSet.Name + '.');
+      LItem.AddPair('type', LSet.TypeName);
+      LItem.AddPair('ttl', TJSONNumber.Create(LSet.TTL));
+      LValues := TJSONArray.Create;
+      LItem.AddPair('rrdatas', LValues);
+      for LValue in LSet.Values do
+        LValues.Add(LValue);
+    end;
+  end;
+
+begin
+  LChange := TJSONObject.Create;
+  try
+    Add('deletions', ARemove);
+    Add('additions', AAdd);
+    ExecuteRequest(rmPOST, Format('/projects/%s/managedZones/%s/changes', [FProjectId, AZone.Id]), LChange).Free;
+  finally
+    FreeAndNil(LChange);
+  end;
 end;
 
 end.

@@ -13,6 +13,7 @@ uses
   System.JSON,
   FMX.Types,
   ACME.Client.Types,
+  ACME.Client.SecureFiles,
   ACME.TaurusCrypto;
 
 type
@@ -497,6 +498,7 @@ begin
 
   if FileExists(AccountFile) then
   begin
+    RestrictSecretFile(AccountFile);   // it holds the account's private key
     S := TStringList.Create;
     try
       S.LoadFromFile(AccountFile);
@@ -562,13 +564,7 @@ begin
     Json.AddPair('AccountUrl', FAccountUrl);
     Json.AddPair('PrivateKeyPem', KeyPem);
 
-    S := TStringList.Create;
-    try
-      S.Text := Json.ToJSON;
-      S.SaveToFile(AccountFile, TEncoding.UTF8);
-    finally
-      FreeAndNil(S);
-    end;
+    WriteSecretFile(AccountFile, Json.ToJSON);
   finally
     FreeAndNil(Json);
   end;
@@ -628,7 +624,7 @@ end;
 procedure TAcmeClient.WritePemFile(const FileName, Contents: string);
 begin
   EnsureDir(TPath.GetDirectoryName(FileName));
-  TFile.WriteAllText(FileName, Contents, TEncoding.UTF8);
+  TFile.WriteAllText(FileName, Contents);   // without a BOM, which OpenSSL may not accept
 end;
 
 procedure TAcmeClient.UpdateLiveCertificate(const Name: string; Version: Integer);
@@ -657,7 +653,7 @@ begin
   TFile.Copy(CertSrc,  TPath.Combine(Live, 'cert.pem'), True);
   TFile.Copy(ChainSrc, TPath.Combine(Live, 'chain.pem'), True);
   TFile.Copy(FullSrc,  TPath.Combine(Live, 'fullchain.pem'), True);
-  TFile.Copy(KeySrc,   TPath.Combine(Live, 'privkey.pem'), True);
+  WriteSecretFile(TPath.Combine(Live, 'privkey.pem'), TFile.ReadAllText(KeySrc, TEncoding.UTF8));
 
 {$ELSE}
   // Linux/macOS: use symlinks
@@ -870,6 +866,7 @@ begin
   Archive := GetArchiveDir(Name);
   RenewalFile := GetRenewalFile(Name);
 
+  CreateProtectedFolder(GetStorageRoot);
   EnsureDir(Live);
   EnsureDir(Archive);
   EnsureDir(TPath.GetDirectoryName(RenewalFile));
@@ -882,7 +879,7 @@ begin
   WritePemFile(TPath.Combine(Archive, Format('chain%d.pem', [Version])), ChainPem);
   WritePemFile(TPath.Combine(Archive, Format('fullchain%d.pem', [Version])),
     CertPem + sLineBreak + ChainPem);
-  WritePemFile(TPath.Combine(Archive, Format('privkey%d.pem', [Version])), PrivateKeyPem);
+  WriteSecretFile(TPath.Combine(Archive, Format('privkey%d.pem', [Version])), PrivateKeyPem);
 
   // Update "live" files
   UpdateLiveCertificate(Name, Version);
@@ -907,6 +904,10 @@ begin
   finally
     FreeAndNil(J);
   end;
+
+  // Keys from before they were restricted
+  for var OldKey in TDirectory.GetFiles(Archive, 'privkey*.pem') do
+    RestrictSecretFile(OldKey);
 end;
 
 

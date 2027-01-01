@@ -280,7 +280,6 @@ object MainForm: TMainForm
               Size.Width = 900.000000000000000000
               Size.Height = 552.000000000000000000
               Size.PlatformDefault = False
-              OnItemClick = RecordsListItemClick
             end
           end
         end
@@ -385,6 +384,7 @@ object MainForm: TMainForm
           object ApiKeyEdit: TEdit
             Touch.InteractiveGestures = [LongTap, DoubleTap]
             Align = Top
+            Password = True
             Position.Y = 110.000000000000000000
             Hint = 'API key'
             Margins.Top = 12.000000000000000000

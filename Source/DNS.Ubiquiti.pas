@@ -63,7 +63,14 @@ constructor TUbiquitiDNSProvider.Create(const AURL, AUsername, APassword, A2FATo
 begin
   inherited Create('', '');
 
-  FBaseURL := AURL.Trim(['/']);
+  FBaseURL := AURL.Trim.TrimRight(['/']);
+
+  // The user name, password and 2FA token go to this address
+  if not (FBaseURL.StartsWith('https://', True) or
+          FBaseURL.StartsWith('http://localhost:', True) or
+          FBaseURL.StartsWith('http://127.0.0.1:')) then
+    raise EDNSException.Create('The UniFi address must start with https://');
+
   FUsername := AUsername;
   FPassword := APassword;
   F2FAToken := A2FAToken;
@@ -347,6 +354,7 @@ var
   LResponse: TJSONValue;
   LResource: string;
 begin
+  CheckPathPart(ARecordId, 'record id');
   if ARecordId = '' then
     raise EDNSException.Create('Record ID required');
 
@@ -369,6 +377,7 @@ var
   LResponse: TJSONValue;
   LResource: string;
 begin
+  LResponse := nil;
   if not ValidateRecord(ARecord) then
     raise EDNSException.Create('Invalid DNS record data');
 
@@ -393,6 +402,8 @@ var
   LResponse: TJSONValue;
   LResource: string;
 begin
+  LResponse := nil;
+  CheckPathPart(ARecord.Id, 'record id');
   if ARecord.Id = '' then
     raise EDNSException.Create('Record ID required for update');
 
@@ -416,6 +427,7 @@ var
   LResponse: TJSONValue;
   LResource: string;
 begin
+  CheckPathPart(ARecordId, 'record id');
   if ARecordId = '' then
     raise EDNSException.Create('Record ID required for delete');
 

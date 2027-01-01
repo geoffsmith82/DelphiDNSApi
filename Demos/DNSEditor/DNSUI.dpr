@@ -13,7 +13,9 @@ uses
   DNS.Helpers in '..\..\Source\DNS.Helpers.pas',
   DNS.Route53 in '..\..\Source\DNS.Route53.pas',
   DNS.Ubiquiti in '..\..\Source\DNS.Ubiquiti.pas',
-  DNS.Vultr in '..\..\Source\DNS.Vultr.pas';
+  DNS.Vultr in '..\..\Source\DNS.Vultr.pas',
+  ApiKeyStore in '..\..\Libs\ApiKeyStore\ApiKeyStore.pas',
+  ApiKeyStore.Windows in '..\..\Libs\ApiKeyStore\ApiKeyStore.Windows.pas';
 
 {$R *.res}
 
